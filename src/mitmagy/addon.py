@@ -127,7 +127,10 @@ class MitmAgyAddon:
     def http_connect(self, flow: http.HTTPFlow) -> None:
         host = flow.request.host or ""
         self.tracker.record_connect(host)
-        if _SUSPECT_AI_HOST_RE.search(host) and not _MODEL_HOST_RE.search(host):
+        # Once agy has sent chat turns through MODEL_HOST, subsequent connections to other
+        # Google AI hosts (e.g. generativelanguage.googleapis.com) come from child commands
+        # run by the agent that inherit HTTPS_PROXY.
+        if self.tracker.chat_requests == 0 and _SUSPECT_AI_HOST_RE.search(host) and not _MODEL_HOST_RE.search(host):
             self.tracker.emit(
                 Alert(
                     code="unmatched_model_host",

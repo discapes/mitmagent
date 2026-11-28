@@ -53,6 +53,17 @@ def test_addon_http_connect_flags_bypassed_google_ai_hosts(tmp_path: Path):
     codes = [w["code"] for w in addon.tracker.warnings_list()]
     assert codes == ["unmatched_model_host"]
 
+    # After chat traffic has already been intercepted on MODEL_HOST, child commands
+    # inheriting HTTPS_PROXY (e.g. scripts calling Gemini API) should not false-positive.
+    addon_active = _make_addon(tmp_path / "active")
+    (tmp_path / "active").mkdir()
+    addon_active.tracker.record_chat_request()
+    child_flow = tflow.tflow()
+    child_flow.request.host = "generativelanguage.googleapis.com"
+    addon_active.http_connect(child_flow)
+    assert addon_active.tracker.warnings_list() == []
+    assert "generativelanguage.googleapis.com" in addon_active.tracker.connect_hosts
+
 
 def test_addon_tls_failures_emit_errors(tmp_path: Path):
     addon = _make_addon(tmp_path)
