@@ -100,3 +100,5 @@ uv sync
 uv run pytest
 uv build
 ```
+
+When committing fixtures, tests, or diffs, keep them sanitized—use placeholder IDs and omit real conversation UUIDs, tokens, or account-linked `agy` session data.

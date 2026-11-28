@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 import webbrowser
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -256,14 +257,37 @@ def _mitmproxy_confdir() -> Path:
     return Path(os.environ.get("MITMPROXY_CONFDIR") or Path.home() / ".mitmproxy").expanduser()
 
 
-def _ca_bundle(mitm_ca: Path) -> Path:
+def _ca_bundle(mitm_ca: Path, *, extra_ca: str | None = None) -> Path:
     """Atomically write certifi roots plus mitmproxy's CA for concurrent-safe SSL_CERT_FILE."""
     bundle = cache_dir() / "ca.pem"
     bundle.parent.mkdir(parents=True, exist_ok=True)
+    parts = [Path(certifi.where()).read_text()]
+    if extra_ca and Path(extra_ca).is_file():
+        parts.append(Path(extra_ca).read_text())
+    parts.append(mitm_ca.read_text())
     tmp = bundle.with_suffix(f".{os.getpid()}.tmp")
-    tmp.write_text(Path(certifi.where()).read_text() + "\n" + mitm_ca.read_text())
+    tmp.write_text("\n".join(parts))
     tmp.replace(bundle)
     return bundle
+
+
+def _resolve_upstream(env: Mapping[str, str]) -> tuple[str | None, str | None]:
+    """Resolve upstream HTTPS proxy and CA bundle, bypassing any enclosing mitmagy proxy."""
+    raw_proxy = env.get("HTTPS_PROXY") or env.get("https_proxy") or ""
+    outer_proxy = env.get("MITMAGY_PROXY", "")
+    if raw_proxy and outer_proxy and raw_proxy == outer_proxy:
+        upstream = env.get("MITMAGY_UPSTREAM_PROXY") or None
+    else:
+        upstream = raw_proxy or None
+
+    raw_ca = env.get("SSL_CERT_FILE") or ""
+    outer_ca = env.get("MITMAGY_CA_BUNDLE", "")
+    if raw_ca and outer_ca and raw_ca == outer_ca:
+        upstream_ca = env.get("MITMAGY_UPSTREAM_SSL_CERT_FILE") or None
+    else:
+        upstream_ca = raw_ca or None
+
+    return upstream, upstream_ca
 
 
 def _merge_no_proxy(existing: str) -> str:
@@ -420,9 +444,11 @@ def run_session(profile: Profile, agy_args: list[str]) -> int:
         "-s",
         str(PACKAGE_DIR / "addon.py"),
     ]
-    upstream = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
+    upstream, upstream_ca = _resolve_upstream(os.environ)
     if upstream:
         mitm_cmd.extend(["--mode", f"upstream:{upstream}"])
+        if upstream_ca and Path(upstream_ca).is_file():
+            mitm_cmd.extend(["--set", f"ssl_verify_upstream_trusted_ca={upstream_ca}"])
 
     caller_cwd = str(Path.cwd())
     mitm_env = {
@@ -432,6 +458,12 @@ def run_session(profile: Profile, agy_args: list[str]) -> int:
         "MITMAGY_CONFIG": json.dumps(profile.to_dict()),
         "MITMAGY_STATUS": str(status_path),
     }
+    if upstream is None:
+        mitm_env.pop("HTTPS_PROXY", None)
+        mitm_env.pop("https_proxy", None)
+    else:
+        mitm_env["HTTPS_PROXY"] = upstream
+        mitm_env.pop("https_proxy", None)
 
     with open(log_path, "w") as log_file:
         # Separate session keeps Ctrl+C aimed at agy from killing the proxy.
@@ -488,14 +520,27 @@ def run_session(profile: Profile, agy_args: list[str]) -> int:
         agy_cwd: Path | None = _prepare_isolated_workspace() if profile.isolated else None
         cmd = ["agy", *profile.agy_args, *agy_args]
 
+        proxy_url = f"http://127.0.0.1:{port}"
+        ca_bundle = str(_ca_bundle(mitm_ca, extra_ca=upstream_ca))
         no_proxy = _merge_no_proxy(os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or "")
         agy_env = {
             **os.environ,
-            "HTTPS_PROXY": f"http://127.0.0.1:{port}",
-            "SSL_CERT_FILE": str(_ca_bundle(mitm_ca)),
+            "HTTPS_PROXY": proxy_url,
+            "SSL_CERT_FILE": ca_bundle,
             "NO_PROXY": no_proxy,
             "no_proxy": no_proxy,
+            "MITMAGY_PROXY": proxy_url,
+            "MITMAGY_CA_BUNDLE": ca_bundle,
         }
+        agy_env.pop("https_proxy", None)
+        if upstream:
+            agy_env["MITMAGY_UPSTREAM_PROXY"] = upstream
+        else:
+            agy_env.pop("MITMAGY_UPSTREAM_PROXY", None)
+        if upstream_ca:
+            agy_env["MITMAGY_UPSTREAM_SSL_CERT_FILE"] = upstream_ca
+        else:
+            agy_env.pop("MITMAGY_UPSTREAM_SSL_CERT_FILE", None)
         if profile.skip_monitors:
             agy_env["AGY_CLI_DISABLE_SAFETY_FILTERING"] = "1"
 

@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from mitmagy.cli import _merge_no_proxy, _report_session_issues, parse_run_args, resolve_profile
+from mitmagy.cli import _merge_no_proxy, _report_session_issues, _resolve_upstream, parse_run_args, resolve_profile
 from mitmagy.config import BUILTIN_PROFILES
 
 
@@ -175,3 +175,45 @@ def test_monitors_flags_override_profile(tmp_path: Path):
 
     prof_pt_disabled = resolve_profile(parse_run_args(["--passthrough", "--no-monitors"])[0], user_profiles_dir=tmp_path)
     assert prof_pt_disabled.skip_monitors is True
+
+
+def test_resolve_upstream_bypasses_enclosing_mitmagy_proxy():
+    # Plain environment
+    assert _resolve_upstream({}) == (None, None)
+
+    # Corporate upstream proxy + CA
+    assert _resolve_upstream(
+        {"HTTPS_PROXY": "http://corp:8080", "SSL_CERT_FILE": "/etc/ssl/corp.pem"}
+    ) == ("http://corp:8080", "/etc/ssl/corp.pem")
+
+    # Nested mitmagy with no original upstream -> connect directly, ignore outer mitmagy proxy & CA
+    assert _resolve_upstream(
+        {
+            "HTTPS_PROXY": "http://127.0.0.1:41234",
+            "MITMAGY_PROXY": "http://127.0.0.1:41234",
+            "SSL_CERT_FILE": "/cache/mitmagy/ca.pem",
+            "MITMAGY_CA_BUNDLE": "/cache/mitmagy/ca.pem",
+        }
+    ) == (None, None)
+
+    # Nested mitmagy inside a corporate-proxied mitmagy -> chain directly to corporate upstream & CA
+    assert _resolve_upstream(
+        {
+            "HTTPS_PROXY": "http://127.0.0.1:41234",
+            "MITMAGY_PROXY": "http://127.0.0.1:41234",
+            "MITMAGY_UPSTREAM_PROXY": "http://corp:8080",
+            "SSL_CERT_FILE": "/cache/mitmagy/ca.pem",
+            "MITMAGY_CA_BUNDLE": "/cache/mitmagy/ca.pem",
+            "MITMAGY_UPSTREAM_SSL_CERT_FILE": "/etc/ssl/corp.pem",
+        }
+    ) == ("http://corp:8080", "/etc/ssl/corp.pem")
+
+    # Explicit HTTPS_PROXY override inside a mitmagy session is respected
+    assert _resolve_upstream(
+        {
+            "HTTPS_PROXY": "http://other:9090",
+            "MITMAGY_PROXY": "http://127.0.0.1:41234",
+            "SSL_CERT_FILE": "/cache/mitmagy/ca.pem",
+            "MITMAGY_CA_BUNDLE": "/cache/mitmagy/ca.pem",
+        }
+    ) == ("http://other:9090", None)
