@@ -1,0 +1,23 @@
+[project]
+name = "mitmagy"
+version = "0.1.0"
+description = "Run the Antigravity CLI (agy) behind mitmproxy with a lean system prompt, trimmed coding tools, and composable YAML profiles"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "certifi",
+    "mitmproxy",
+    "ruamel.yaml",
+]
+
+[project.scripts]
+mitmagy = "mitmagy.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest",
+]
+
+[build-system]
+requires = ["uv_build>=0.13.6,<0.14.0"]
+build-backend = "uv_build"
