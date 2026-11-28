@@ -19,8 +19,12 @@ from mitmagy.rewrite import CHAT_TYPES, extract_system_text, rewrite_request_wit
 
 # Match mitmproxy's `--allow-hosts` semantics (`re.search`, case-insensitive).
 _MODEL_HOST_RE = re.compile(MODEL_HOST, re.IGNORECASE)
-_SUSPECT_AI_HOST_RE = re.compile(
-    r"(?:cloudcode|antigravity|generativelanguage|aiplatform|codeassist|gemini)[^.]*\.googleapis\.com$",
+_INTERNAL_AI_HOST_RE = re.compile(
+    r"(?:cloudcode|antigravity|codeassist)[^.]*\.googleapis\.com$",
+    re.IGNORECASE,
+)
+_PUBLIC_AI_HOST_RE = re.compile(
+    r"(?:generativelanguage|aiplatform|gemini)[^.]*\.googleapis\.com$",
     re.IGNORECASE,
 )
 
@@ -127,10 +131,14 @@ class MitmAgyAddon:
     def http_connect(self, flow: http.HTTPFlow) -> None:
         host = flow.request.host or ""
         self.tracker.record_connect(host)
-        # Once agy has sent chat turns through MODEL_HOST, subsequent connections to other
-        # Google AI hosts (e.g. generativelanguage.googleapis.com) come from child commands
-        # run by the agent that inherit HTTPS_PROXY.
-        if self.tracker.chat_requests == 0 and _SUSPECT_AI_HOST_RE.search(host) and not _MODEL_HOST_RE.search(host):
+        if _MODEL_HOST_RE.search(host):
+            return
+        # Always flag unmatched internal agy/Code Assist hosts; only flag public Google AI APIs
+        # before any chat turn is intercepted so child commands inheriting HTTPS_PROXY don't false-positive.
+        is_suspect = bool(_INTERNAL_AI_HOST_RE.search(host)) or (
+            self.tracker.chat_requests == 0 and bool(_PUBLIC_AI_HOST_RE.search(host))
+        )
+        if is_suspect:
             self.tracker.emit(
                 Alert(
                     code="unmatched_model_host",
