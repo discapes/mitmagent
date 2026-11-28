@@ -17,7 +17,9 @@ from pathlib import Path
 import certifi
 
 from mitmagy import __version__
+from mitmagy.alerts import Alert, atomic_write_json, format_warning_lines, send_notification
 from mitmagy.config import (
+    MODEL_HOST,
     PACKAGE_DIR,
     Profile,
     cache_dir,
@@ -31,10 +33,8 @@ from mitmagy.config import (
 from mitmagy.inspect import format_stats, render_diff_html
 
 MITMDUMP = Path(sys.executable).parent / "mitmdump"
-# Only Google's Code Assist model endpoint is decrypted. All other HTTPS traffic (including
-# commands run by the coding agent) tunnels untouched with its own TLS verification.
-MODEL_HOST = r"(?:[a-z0-9-]+\.)?cloudcode-pa\.googleapis\.com"
 STARTUP_TIMEOUT_S = 15.0
+ADDON_READY_GRACE_S = 3.0
 
 HELP_TEXT = f"""mitmagy {__version__} — Antigravity CLI (agy) with a lean prompt, trimmed tools, and YAML profiles
 
@@ -64,6 +64,7 @@ Prompt & tool overrides (composable with any profile):
   --no-skills               Omit all skills from the system prompt
   --no-builtin-skills       Omit agy's built-in skills (keep your own)
   --no-rules                Omit AGENTS.md / rule blocks
+  --no-notify               Disable desktop notifications for misses/failures
 
 Commands:
   stats [profile]           Show original vs rewritten sizes and API token usage
@@ -95,6 +96,7 @@ class RunOptions:
     no_skills: bool = False
     no_builtin_skills: bool = False
     no_rules: bool = False
+    no_notify: bool = False
 
 
 def _split_csv(value: str) -> list[str]:
@@ -153,6 +155,8 @@ def parse_run_args(argv: list[str]) -> tuple[RunOptions, list[str]]:
             opts.no_builtin_skills = True
         elif flag == "--no-rules" and not sep:
             opts.no_rules = True
+        elif flag == "--no-notify" and not sep:
+            opts.no_notify = True
         else:
             agy_args.append(arg)
 
@@ -216,6 +220,11 @@ def resolve_profile(opts: RunOptions, *, user_profiles_dir: Path | None = None) 
         profile.drop_builtin_skills = True
     if opts.no_rules:
         profile.include_rules = False
+    if opts.no_notify:
+        profile.notify = False
+
+    if profile.system_file is not None and not Path(profile.system_file).expanduser().is_file():
+        raise SystemExit(f"mitmagy: system prompt file not found: {profile.system_file}")
 
     return profile
 
@@ -289,12 +298,102 @@ def _stop_process(proc: subprocess.Popen[bytes] | subprocess.Popen[str]) -> None
         proc.wait()
 
 
+def _report_session_issues(
+    *,
+    profile: Profile,
+    agy_args: list[str],
+    agy_rc: int,
+    elapsed: float,
+    proxy_dead_rc: int | None,
+    status_path: Path,
+    dump: Path,
+    log_path: Path,
+) -> None:
+    """Surface proxy crashes, zero-interception runs, and recorded session warnings on stderr."""
+    status_data: dict[str, object] | None = None
+    if status_path.is_file():
+        try:
+            loaded = json.loads(status_path.read_text())
+            if isinstance(loaded, dict):
+                status_data = loaded
+        except ValueError:
+            pass
+
+    warnings: list[dict[str, object]] = []
+    if status_data and isinstance(status_data.get("warnings"), list):
+        warnings = [w for w in status_data["warnings"] if isinstance(w, dict)]
+
+    exit_alerts: list[Alert] = []
+    if proxy_dead_rc is not None:
+        exit_alerts.append(
+            Alert(
+                code="proxy_crashed",
+                title="mitmproxy exited unexpectedly",
+                detail=f"mitmdump exited with code {proxy_dead_rc} during the session. See {log_path}",
+                severity="error",
+            )
+        )
+    elif status_data is not None and agy_rc == 0:
+        chat_requests = int(status_data.get("chat_requests", 0))
+        connect_hosts = status_data.get("connect_hosts", [])
+        has_connects = isinstance(connect_hosts, list) and len(connect_hosts) > 0
+        is_prompt_run = any(a in ("-p", "--prompt") or a.startswith("--prompt=") for a in agy_args)
+        is_meta_run = any(a in ("-h", "--help", "-v", "--version") for a in agy_args)
+        if chat_requests == 0 and is_prompt_run and not warnings:
+            exit_alerts.append(
+                Alert(
+                    code="zero_intercepted",
+                    title="No chat requests intercepted",
+                    detail=(
+                        "Prompt run exited cleanly without intercepting any chat requests; "
+                        "agy may have bypassed HTTPS_PROXY or changed its API host/endpoint."
+                    ),
+                )
+            )
+        elif chat_requests == 0 and not has_connects and not is_meta_run and elapsed >= 2.0 and not warnings:
+            exit_alerts.append(
+                Alert(
+                    code="proxy_bypassed",
+                    title="No traffic reached mitmagy proxy",
+                    detail="agy made zero connections through mitmagy's proxy; agy may be ignoring HTTPS_PROXY.",
+                )
+            )
+
+    if exit_alerts:
+        now = time.time()
+        for alert in exit_alerts:
+            send_notification(alert, profile=profile.name, enabled=profile.notify, blocking=True)
+            warnings.append(
+                {
+                    "code": alert.code,
+                    "severity": alert.severity,
+                    "title": alert.title,
+                    "detail": alert.detail,
+                    "count": 1,
+                    "first_seen": now,
+                    "last_seen": now,
+                }
+            )
+        try:
+            atomic_write_json(dump / "warnings.json", warnings)
+        except OSError:
+            pass
+
+    if warnings:
+        print(f"\nmitmagy ({profile.name}) recorded {len(warnings)} issue(s):", file=sys.stderr)
+        for line in format_warning_lines(warnings):
+            print(f"  {line}", file=sys.stderr)
+        print(f"  Log: {log_path}", file=sys.stderr)
+
+
 def run_session(profile: Profile, agy_args: list[str]) -> int:
     """Start mitmdump with `profile`, run `agy` through it, and tear the proxy down on exit."""
     dump = dump_dir(profile.name)
     dump.mkdir(parents=True, exist_ok=True)
     port = _free_port()
     log_path = _prepare_log(dump)
+    status_path = dump / f".session-{os.getpid()}.json"
+    status_path.unlink(missing_ok=True)
     confdir = _mitmproxy_confdir()
     mitm_ca = confdir / "mitmproxy-ca-cert.pem"
 
@@ -322,6 +421,7 @@ def run_session(profile: Profile, agy_args: list[str]) -> int:
         "MITMAGY_DUMP": str(dump),
         "MITMAGY_CWD": caller_cwd,
         "MITMAGY_CONFIG": json.dumps(profile.to_dict()),
+        "MITMAGY_STATUS": str(status_path),
     }
 
     with open(log_path, "w") as log_file:
@@ -335,6 +435,9 @@ def run_session(profile: Profile, agy_args: list[str]) -> int:
         )
 
     agy_proc: subprocess.Popen[bytes] | None = None
+    agy_rc: int | None = None
+    session_start: float | None = None
+    proxy_dead_rc: int | None = None
     prev_handlers: dict[int, object] = {}
 
     def _on_signal(signum: int, _frame: object) -> None:
@@ -347,12 +450,27 @@ def run_session(profile: Profile, agy_args: list[str]) -> int:
 
     try:
         deadline = time.monotonic() + STARTUP_TIMEOUT_S
-        while not (_listening(port) and mitm_ca.is_file() and mitm_ca.stat().st_size > 0):
+        listening_since: float | None = None
+        while True:
+            is_up = _listening(port) and mitm_ca.is_file() and mitm_ca.stat().st_size > 0
+            if is_up and status_path.is_file():
+                break
             if proxy.poll() is not None:
                 detail = log_path.read_text().strip() or f"mitmdump exited with code {proxy.returncode}"
                 print(f"mitmagy: proxy failed to start:\n{detail}", file=sys.stderr)
                 return 1
-            if time.monotonic() >= deadline:
+            now = time.monotonic()
+            if is_up:
+                if listening_since is None:
+                    listening_since = now
+                elif now - listening_since >= ADDON_READY_GRACE_S:
+                    detail = log_path.read_text().strip()
+                    print(
+                        f"mitmagy: proxy is listening on 127.0.0.1:{port}, but the mitmagy addon failed to initialize:\n{detail}",
+                        file=sys.stderr,
+                    )
+                    return 1
+            if now >= deadline:
                 detail = log_path.read_text().strip()
                 print(f"mitmagy: timed out waiting for proxy on 127.0.0.1:{port}\n{detail}", file=sys.stderr)
                 return 1
@@ -370,6 +488,7 @@ def run_session(profile: Profile, agy_args: list[str]) -> int:
             "no_proxy": no_proxy,
         }
 
+        session_start = time.monotonic()
         try:
             agy_proc = subprocess.Popen(cmd, env=agy_env, cwd=agy_cwd)
         except FileNotFoundError:
@@ -378,14 +497,29 @@ def run_session(profile: Profile, agy_args: list[str]) -> int:
 
         while True:
             try:
-                return agy_proc.wait()
+                agy_rc = agy_proc.wait()
+                return agy_rc
             except KeyboardInterrupt:
                 # agy receives the same Ctrl+C from the foreground process group.
                 pass
     finally:
         for sig, handler in prev_handlers.items():
             signal.signal(sig, handler)
+        if session_start is not None:
+            proxy_dead_rc = proxy.poll()
         _stop_process(proxy)
+        if session_start is not None and agy_rc is not None:
+            _report_session_issues(
+                profile=profile,
+                agy_args=agy_args,
+                agy_rc=agy_rc,
+                elapsed=time.monotonic() - session_start,
+                proxy_dead_rc=proxy_dead_rc,
+                status_path=status_path,
+                dump=dump,
+                log_path=log_path,
+            )
+        status_path.unlink(missing_ok=True)
 
 
 def _cmd_stats(argv: list[str]) -> int:

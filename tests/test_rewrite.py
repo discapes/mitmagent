@@ -7,6 +7,7 @@ from mitmagy.rewrite import (
     extract_rules,
     extract_skills,
     rewrite_request,
+    rewrite_request_with_warnings,
     strip_work_efficiently_nudge,
     trim_tool_schema,
     unwrap_user_request,
@@ -269,3 +270,61 @@ def test_extract_rules_preserves_order():
 def test_trim_tool_schema_leaves_unrelated_tools_untouched():
     tool = {"name": "read_file", "description": "Read", "parameters": {"type": "OBJECT", "properties": {"Path": {}}}}
     assert trim_tool_schema(tool) == tool
+
+
+def test_rewrite_warnings_clean_on_expected_payload():
+    _, warnings = rewrite_request_with_warnings(_make_request(), BUILTIN_PROFILES["code"], cwd="/work/repo")
+    assert warnings == []
+
+
+def test_rewrite_warnings_detect_payload_and_prompt_drift():
+    _, w_missing = rewrite_request_with_warnings({"model": "x"}, BUILTIN_PROFILES["code"], cwd="/work/repo")
+    assert [w.code for w in w_missing] == ["missing_request_object"]
+
+    drifted_sys = (
+        "<identity>Antigravity</identity>\n"
+        "<skills>\nSkills list: my-skill -> /path/SKILL.md\n</skills>\n"
+        "<user_rules>\n<NEW_RULE>Always test.</NEW_RULE>\n</user_rules>\n"
+    )
+    drifted_user = (
+        "<USER_REQUEST>\nFix bug\n</USER_REQUEST>\n"
+        "<IDE_CONTEXT>\nopen_file: main.py\n</IDE_CONTEXT>"
+    )
+    body = _make_request(system_text=drifted_sys, user_text=drifted_user)
+    # Change ArtifactMetadata wording so trimming misses it
+    body["request"]["tools"][0]["functionDeclarations"][1]["description"] = "Create file. Supply ArtifactMetadata for artifacts."
+    # Add a nudge whose wording drifted (missing period after efficiently)
+    body["request"]["contents"].append(
+        {"role": "user", "parts": [{"text": "<SYSTEM_MESSAGE>\nReminder: work efficiently — batch calls\n</SYSTEM_MESSAGE>"}]}
+    )
+
+    _, warnings = rewrite_request_with_warnings(body, BUILTIN_PROFILES["code"], cwd="/work/repo")
+    codes = {w.code for w in warnings}
+    assert {
+        "session_context_missed",
+        "rules_extraction_missed",
+        "skills_extraction_missed",
+        "artifact_trim_missed",
+        "user_unwrap_missed",
+        "nudge_strip_missed",
+    } <= codes
+    unwrap_alert = next(w for w in warnings if w.code == "user_unwrap_missed")
+    assert "IDE_CONTEXT" in unwrap_alert.detail
+
+
+def test_rewrite_warnings_detect_unrecognized_and_missed_tools():
+    body = _make_request()
+    body["request"]["tools"] = [
+        {
+            "functionDeclarations": [
+                {"name": "ReadFileV2", "description": "Read", "parameters": {"type": "OBJECT", "properties": {}}},
+                {"name": "EditFileV2", "description": "Edit", "parameters": {"type": "OBJECT", "properties": {}}},
+                {"name": "RunShellV2", "description": "Run", "parameters": {"type": "OBJECT", "properties": {}}},
+            ]
+        }
+    ]
+    prof = Profile.from_dict(BUILTIN_PROFILES["code"].to_dict())
+    prof.keep_tools = ["read_file"]
+    _, warnings = rewrite_request_with_warnings(body, prof, cwd="/work/repo")
+    codes = {w.code for w in warnings}
+    assert {"unrecognized_tool_names", "keep_tools_missed"} <= codes

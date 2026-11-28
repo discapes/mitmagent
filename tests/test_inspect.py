@@ -76,3 +76,10 @@ def test_stats_and_html_diff_render(tmp_path: Path):
     assert "dropped" in doc
     assert "<h2>User messages</h2>" in doc
     assert doc.index("write_file") < doc.index("read_file") < doc.index("swarm")
+
+    (tmp_path / "warnings.json").write_text(
+        json.dumps([{"severity": "warning", "title": "Unwrap failed", "detail": "extra tag", "count": 2}])
+    )
+    stats_with_warn = format_stats("code", base_dump=tmp_path)
+    assert "Warnings (1):" in stats_with_warn
+    assert "[WARNING] Unwrap failed (x2): extra tag" in stats_with_warn

@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from mitmagy.alerts import format_warning_lines
 from mitmagy.config import dump_dir
 
 _TOKEN_RE = re.compile(r"\n|[^\n]+?(?:(?<=[.!?])(?= )|(?=\n)|$)")
@@ -100,8 +101,21 @@ def _format_usage_line(label: str, data: dict[str, Any]) -> str:
     return f"{label}: Prompt {prompt_tok:,d}{cache_str}  |  Output: {cand_tok:,d}{thought_str}"
 
 
+def load_warnings(profile: str, *, base_dump: Path | None = None) -> list[dict[str, Any]]:
+    d = base_dump if base_dump is not None else dump_dir(profile)
+    path = d / "warnings.json"
+    if not path.is_file():
+        return []
+    try:
+        data = json.loads(path.read_text())
+    except ValueError:
+        return []
+    return [item for item in data if isinstance(item, dict)] if isinstance(data, list) else []
+
+
 def format_stats(profile: str, *, base_dump: Path | None = None) -> str:
     original, sent, usage, session = load_captured(profile, base_dump=base_dump)
+    warnings = load_warnings(profile, base_dump=base_dump)
     before = measure_payload(original)
     after = measure_payload(sent)
     dropped = [t for t in before.tool_names if t not in after.tool_names]
@@ -126,6 +140,10 @@ def format_stats(profile: str, *, base_dump: Path | None = None) -> str:
         lines.append(_format_usage_line("Last turn", usage))
     if session and int(session.get("turns", 0)) > 1:
         lines.append(_format_usage_line(f"Session ({session['turns']} turns)", session))
+    if warnings:
+        lines.append("")
+        lines.append(f"Warnings ({len(warnings)}):")
+        lines.extend(f"  {line}" for line in format_warning_lines(warnings))
     return "\n".join(lines)
 
 

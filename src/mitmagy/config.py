@@ -12,6 +12,10 @@ from ruamel.yaml import YAML
 
 PACKAGE_DIR = Path(__file__).parent
 
+# Only Google's Code Assist model endpoint is decrypted. All other HTTPS traffic (including
+# commands run by the coding agent) tunnels untouched with its own TLS verification.
+MODEL_HOST = r"(?:[a-z0-9-]+\.)?cloudcode-pa\.googleapis\.com"
+
 SystemMode = Literal["replace", "strip", "passthrough"]
 StripSystemMessages = Literal["none", "nudges", "all"]
 
@@ -70,6 +74,7 @@ class Profile:
     unwrap_user_messages: bool = True
     strip_system_messages: StripSystemMessages = "none"
     isolated: bool = False
+    notify: bool = True
     agy_args: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:

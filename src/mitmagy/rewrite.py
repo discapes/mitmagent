@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+from mitmagy.alerts import Alert
 from mitmagy.config import Profile
 
 CHAT_TYPES = {"agent", "custom_agent"}
@@ -42,6 +43,8 @@ TOOL_DEPENDENT_SKILLS: dict[str, set[str]] = {
 }
 
 _RULE_RE = re.compile(r"<RULE\[(.+?)\]>\n(.*?)\n?</RULE\[\1\]>", re.S)
+_USER_RULES_BLOCK_RE = re.compile(r"<user_rules>([\s\S]*?)</user_rules>")
+_SKILLS_BLOCK_RE = re.compile(r"<skills>([\s\S]*?)</skills>")
 _SKILL_RE = re.compile(r"^- (\S+) \((.+?)\):.*$", re.M)
 _TRAILING_METADATA_RE = re.compile(
     r"(?:\s*<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>[\s\S]*?</(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>)*\s*$"
@@ -51,10 +54,15 @@ _WORK_EFFICIENTLY_NUDGE_RE = re.compile(
     r"\n*(?:The following is a <SYSTEM_MESSAGE> not actually sent by the user[^\n]*\n+)?"
     r"<SYSTEM_MESSAGE>\s*Reminder: work efficiently\.[\s\S]*?</SYSTEM_MESSAGE>\s*"
 )
+_RESIDUAL_NUDGE_RE = re.compile(
+    r"(?:^|\n)<SYSTEM_MESSAGE>\s*Reminder:\s*work efficiently[\s\S]*?</SYSTEM_MESSAGE>",
+    re.I,
+)
 _ARTIFACT_SENTENCE = (
     " When creating an artifact, always provide ArtifactMetadata. "
     "When creating non-artifact files, do not provide it."
 )
+_SESSION_PLACEHOLDERS = ("{session_info}", "{cwd}", "{os}", "{workspaces}")
 
 
 def extract_system_text(req: dict[str, Any]) -> str:
@@ -284,7 +292,140 @@ def _render_system_prompt(
     return rendered.strip() or None
 
 
-def _rewrite_contents(contents: list[dict[str, Any]], profile: Profile) -> list[dict[str, Any]]:
+def _check_tool_warnings(
+    orig_tools: list[dict[str, Any]],
+    kept_tools: list[dict[str, Any]],
+    profile: Profile,
+    warnings: list[Alert],
+) -> None:
+    orig_names = [
+        f["name"]
+        for group in orig_tools
+        for f in group.get("functionDeclarations", [])
+        if isinstance(f, dict) and isinstance(f.get("name"), str)
+    ]
+    if not orig_names:
+        return
+
+    if not profile.strip_tools:
+        if len(orig_names) >= 3 and not (set(orig_names) & BUILTIN_TOOLS):
+            warnings.append(
+                Alert(
+                    code="unrecognized_tool_names",
+                    title="No known built-in tools matched",
+                    detail=(
+                        f"None of the {len(orig_names)} tool declarations matched known agy built-in tools; "
+                        "agy may have renamed its tools."
+                    ),
+                )
+            )
+        if profile.keep_tools and not (set(profile.keep_tools) & set(orig_names)):
+            warnings.append(
+                Alert(
+                    code="keep_tools_missed",
+                    title="Configured keep_tools matched nothing",
+                    detail=f"None of keep_tools ({', '.join(profile.keep_tools)}) appeared in the request.",
+                )
+            )
+
+    if profile.trim_tool_schemas and not profile.strip_tools:
+        for group in kept_tools:
+            for decl in group.get("functionDeclarations", []):
+                name = decl.get("name")
+                if name not in ("write_file", "edit_file"):
+                    continue
+                desc = decl.get("description", "")
+                props = decl.get("parameters", {}).get("properties", {}) if isinstance(decl.get("parameters"), dict) else {}
+                still_in_desc = isinstance(desc, str) and "ArtifactMetadata" in desc
+                still_in_props = isinstance(props, dict) and "ArtifactMetadata" in props
+                if still_in_desc or still_in_props:
+                    warnings.append(
+                        Alert(
+                            code="artifact_trim_missed",
+                            title="ArtifactMetadata schema trim missed",
+                            detail=(
+                                f"Tool {name!r} still references ArtifactMetadata after trimming; "
+                                "agy's schema or description wording may have changed."
+                            ),
+                        )
+                    )
+
+
+def _check_system_warnings(
+    agy_prompt: str,
+    profile: Profile,
+    template: str,
+    *,
+    extracted_rules: list[tuple[str, str]],
+    warnings: list[Alert],
+) -> None:
+    if not agy_prompt.strip():
+        warnings.append(
+            Alert(
+                code="empty_system_prompt",
+                title="Original system prompt was empty",
+                detail="Original request had no systemInstruction text; agy may have moved its system prompt.",
+            )
+        )
+        return
+
+    # Strip user-authored rules before probing agy's own prompt tags so user prose cannot false-positive.
+    agy_structural = _USER_RULES_BLOCK_RE.sub("", agy_prompt)
+
+    if any(ph in template for ph in _SESSION_PLACEHOLDERS):
+        if "<user_information>" not in agy_structural:
+            warnings.append(
+                Alert(
+                    code="session_context_missed",
+                    title="Missing <user_information> block",
+                    detail="Original system prompt lacked <user_information>; falling back to launch cwd.",
+                )
+            )
+        else:
+            user_info = agy_structural.partition("<user_information>")[2].partition("</user_information>")[0]
+            if not re.search(r"^Command Working Directory:\s*(.+)$", user_info, re.M):
+                warnings.append(
+                    Alert(
+                        code="cwd_extraction_missed",
+                        title="Could not parse working directory",
+                        detail="Found <user_information> but failed to parse 'Command Working Directory'; falling back to launch cwd.",
+                    )
+                )
+
+    if profile.include_rules and not extracted_rules:
+        rules_match = _USER_RULES_BLOCK_RE.search(agy_prompt)
+        has_rule_content = "<RULE[" in agy_prompt or (rules_match is not None and bool(rules_match.group(1).strip()))
+        if has_rule_content:
+            warnings.append(
+                Alert(
+                    code="rules_extraction_missed",
+                    title="Failed to extract rule blocks",
+                    detail="Found rule content in agy's system prompt, but extracted 0 rules; rule tag format may have changed.",
+                )
+            )
+
+    if profile.include_skills:
+        skills_match = _SKILLS_BLOCK_RE.search(agy_structural)
+        has_skills_section = (skills_match is not None and bool(skills_match.group(1).strip())) or (
+            "Available skills:\n" in agy_structural
+        )
+        if has_skills_section:
+            block = agy_structural.partition("Available skills:\n")[2].partition("</skills>")[0]
+            if not _SKILL_RE.search(block):
+                warnings.append(
+                    Alert(
+                        code="skills_extraction_missed",
+                        title="Failed to extract skills",
+                        detail="Found <skills> block in agy's system prompt, but parsed 0 skill entries; skill list format may have changed.",
+                    )
+                )
+
+
+def _rewrite_contents(
+    contents: list[dict[str, Any]],
+    profile: Profile,
+    warnings: list[Alert] | None = None,
+) -> list[dict[str, Any]]:
     rewritten: list[dict[str, Any]] = []
     for msg in contents:
         role = msg.get("role")
@@ -300,13 +441,36 @@ def _rewrite_contents(contents: list[dict[str, Any]], profile: Profile) -> list[
                 continue
 
             if role == "user" and isinstance(part.get("text"), str):
-                text = part["text"]
+                orig_text = part["text"]
+                text = orig_text
                 if profile.strip_system_messages == "all" and "<SYSTEM_MESSAGE>" in text:
                     continue
                 if profile.unwrap_user_messages:
                     text = unwrap_user_request(text)
+                    if warnings is not None and orig_text.lstrip().startswith("<USER_REQUEST>") and text == orig_text:
+                        trailing = orig_text.rpartition("</USER_REQUEST>")[2]
+                        extra_tags = sorted(set(re.findall(r"</([A-Z0-9_]+)>", trailing)))
+                        tag_hint = f" (trailing tags: {', '.join(extra_tags)})" if extra_tags else ""
+                        warnings.append(
+                            Alert(
+                                code="user_unwrap_missed",
+                                title="Failed to unwrap <USER_REQUEST>",
+                                detail=(
+                                    f"User message remained wrapped in <USER_REQUEST>{tag_hint}; "
+                                    "agy wrapper or trailing metadata tags may have changed."
+                                ),
+                            )
+                        )
                 if profile.strip_system_messages == "nudges":
                     text = strip_work_efficiently_nudge(text)
+                    if warnings is not None and _RESIDUAL_NUDGE_RE.search(text):
+                        warnings.append(
+                            Alert(
+                                code="nudge_strip_missed",
+                                title="Failed to strip work-efficiently nudge",
+                                detail="Found a work-efficiently <SYSTEM_MESSAGE> still present after stripping; nudge format may have changed.",
+                            )
+                        )
                     if not text:
                         continue
                 new_parts.append({**part, "text": text})
@@ -315,6 +479,14 @@ def _rewrite_contents(contents: list[dict[str, Any]], profile: Profile) -> list[
                 resp = fr.get("response")
                 if isinstance(resp, dict) and isinstance(resp.get("output"), str) and "<SYSTEM_MESSAGE>" in resp["output"]:
                     cleaned_output = strip_work_efficiently_nudge(resp["output"])
+                    if warnings is not None and _RESIDUAL_NUDGE_RE.search(cleaned_output):
+                        warnings.append(
+                            Alert(
+                                code="nudge_strip_missed",
+                                title="Failed to strip work-efficiently nudge",
+                                detail="Found a work-efficiently <SYSTEM_MESSAGE> still present in tool output; nudge format may have changed.",
+                            )
+                        )
                     new_parts.append({
                         **part,
                         "functionResponse": {**fr, "response": {**resp, "output": cleaned_output}},
@@ -329,12 +501,26 @@ def _rewrite_contents(contents: list[dict[str, Any]], profile: Profile) -> list[
     return rewritten
 
 
-def rewrite_request(body: dict[str, Any], profile: Profile, *, cwd: str) -> dict[str, Any]:
-    """Rewrite a v1internal:streamGenerateContent request body according to `profile`."""
+def rewrite_request_with_warnings(
+    body: dict[str, Any],
+    profile: Profile,
+    *,
+    cwd: str,
+) -> tuple[dict[str, Any], list[Alert]]:
+    """Rewrite a v1internal:streamGenerateContent request body and report any drift/miss warnings."""
     result = copy.deepcopy(body)
+    warnings: list[Alert] = []
     req = result.get("request")
     if not isinstance(req, dict):
-        return result
+        warnings.append(
+            Alert(
+                code="missing_request_object",
+                title="Unexpected API request shape",
+                detail="Payload had no 'request' object; agy's request schema may have changed.",
+                severity="error",
+            )
+        )
+        return result, warnings
 
     is_noop = (
         profile.system_mode == "passthrough"
@@ -348,25 +534,33 @@ def rewrite_request(body: dict[str, Any], profile: Profile, *, cwd: str) -> dict
         and not profile.system_append
     )
     if is_noop:
-        return result
+        return result, warnings
 
     # 1. Tools first so dropped tools inform dependent skill filtering.
+    orig_tools = req.get("tools", []) if isinstance(req.get("tools"), list) else []
     dropped_tools: set[str] = set()
+    kept_tools: list[dict[str, Any]] = []
     if profile.strip_tools:
-        _, dropped_tools = filter_tools(req.get("tools", []), profile)
+        _, dropped_tools = filter_tools(orig_tools, profile)
         req.pop("tools", None)
         req.pop("toolConfig", None)
     elif "tools" in req:
-        new_tools, dropped_tools = filter_tools(req["tools"], profile)
-        if new_tools:
-            req["tools"] = new_tools
+        kept_tools, dropped_tools = filter_tools(orig_tools, profile)
+        if kept_tools:
+            req["tools"] = kept_tools
         else:
             req.pop("tools", None)
             req.pop("toolConfig", None)
+    _check_tool_warnings(orig_tools, kept_tools, profile, warnings)
 
     # 2. System instruction.
     agy_prompt = extract_system_text(req)
     conversation_id = str(req.get("labels", {}).get("cascade_id", ""))
+    if profile.system_mode == "replace":
+        template = _load_template(profile)
+        extracted_rules = extract_rules(agy_prompt) if profile.include_rules else []
+        _check_system_warnings(agy_prompt, profile, template, extracted_rules=extracted_rules, warnings=warnings)
+
     new_system = _render_system_prompt(
         agy_prompt,
         profile,
@@ -381,6 +575,12 @@ def rewrite_request(body: dict[str, Any], profile: Profile, *, cwd: str) -> dict
 
     # 3. Conversation contents.
     if isinstance(req.get("contents"), list):
-        req["contents"] = _rewrite_contents(req["contents"], profile)
+        req["contents"] = _rewrite_contents(req["contents"], profile, warnings)
 
-    return result
+    return result, warnings
+
+
+def rewrite_request(body: dict[str, Any], profile: Profile, *, cwd: str) -> dict[str, Any]:
+    """Rewrite a v1internal:streamGenerateContent request body according to `profile`."""
+    rewritten, _ = rewrite_request_with_warnings(body, profile, cwd=cwd)
+    return rewritten

@@ -4,7 +4,8 @@ from pathlib import Path
 
 import pytest
 
-from mitmagy.cli import _merge_no_proxy, parse_run_args, resolve_profile
+from mitmagy.cli import _merge_no_proxy, _report_session_issues, parse_run_args, resolve_profile
+from mitmagy.config import BUILTIN_PROFILES
 
 
 def test_parse_run_args_forwards_agy_flags_and_double_dash():
@@ -89,3 +90,77 @@ def test_show_config_yaml_roundtrips(tmp_path: Path):
 def test_merge_no_proxy_deduplicates():
     assert _merge_no_proxy("internal.corp,localhost") == "internal.corp,localhost,127.0.0.1,::1"
     assert _merge_no_proxy("") == "localhost,127.0.0.1,::1"
+
+
+def test_no_notify_flag_and_missing_yaml_system_file(tmp_path: Path):
+    opts, _ = parse_run_args(["--no-notify"])
+    prof = resolve_profile(opts, user_profiles_dir=tmp_path)
+    assert prof.notify is False
+
+    (tmp_path / "broken.yaml").write_text("extends: code\nsystem_file: ./does-not-exist.md\n")
+    opts_broken, _ = parse_run_args(["-P", "broken"])
+    with pytest.raises(SystemExit, match="system prompt file not found"):
+        resolve_profile(opts_broken, user_profiles_dir=tmp_path)
+
+
+def test_report_session_issues_surfaces_crash_zero_intercept_and_warnings(tmp_path: Path, capsys):
+    import json
+
+    prof = BUILTIN_PROFILES["code"]
+    prof_no_notify = resolve_profile(parse_run_args(["--no-notify"])[0], user_profiles_dir=tmp_path)
+    log_path = tmp_path / "mitm.log"
+    status_path = tmp_path / ".session.json"
+
+    # 1. Proxy crashed mid-session
+    status_path.write_text(json.dumps({"ready": True, "connect_hosts": [], "chat_requests": 0, "warnings": []}))
+    _report_session_issues(
+        profile=prof_no_notify,
+        agy_args=[],
+        agy_rc=1,
+        elapsed=5.0,
+        proxy_dead_rc=2,
+        status_path=status_path,
+        dump=tmp_path,
+        log_path=log_path,
+    )
+    assert "mitmproxy exited unexpectedly" in capsys.readouterr().err
+
+    # 2. Prompt run (-p) finished 0 with zero chat requests intercepted
+    _report_session_issues(
+        profile=prof_no_notify,
+        agy_args=["-p", "hi"],
+        agy_rc=0,
+        elapsed=1.0,
+        proxy_dead_rc=None,
+        status_path=status_path,
+        dump=tmp_path,
+        log_path=log_path,
+    )
+    assert "No chat requests intercepted" in capsys.readouterr().err
+
+    # 3. Normal interactive session that lasted >=2s with zero connections -> proxy_bypassed
+    _report_session_issues(
+        profile=prof_no_notify,
+        agy_args=[],
+        agy_rc=0,
+        elapsed=3.5,
+        proxy_dead_rc=None,
+        status_path=status_path,
+        dump=tmp_path,
+        log_path=log_path,
+    )
+    assert "No traffic reached mitmagy proxy" in capsys.readouterr().err
+
+    # 4. --help run with 0 connects should stay silent
+    _report_session_issues(
+        profile=prof_no_notify,
+        agy_args=["--help"],
+        agy_rc=0,
+        elapsed=3.5,
+        proxy_dead_rc=None,
+        status_path=status_path,
+        dump=tmp_path,
+        log_path=log_path,
+    )
+    assert capsys.readouterr().err == ""
+    assert prof.notify is True
