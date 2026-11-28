@@ -64,6 +64,8 @@ Prompt & tool overrides (composable with any profile):
   --no-skills               Omit all skills from the system prompt
   --no-builtin-skills       Omit agy's built-in skills (keep your own)
   --no-rules                Omit AGENTS.md / rule blocks
+  --no-monitors             Short-circuit agy's LLM safety monitors and disable safety filtering
+  --monitors                Keep agy's LLM safety monitors enabled
   --no-notify               Disable desktop notifications for misses/failures
 
 Commands:
@@ -96,6 +98,7 @@ class RunOptions:
     no_skills: bool = False
     no_builtin_skills: bool = False
     no_rules: bool = False
+    skip_monitors: bool | None = None
     no_notify: bool = False
 
 
@@ -155,6 +158,10 @@ def parse_run_args(argv: list[str]) -> tuple[RunOptions, list[str]]:
             opts.no_builtin_skills = True
         elif flag == "--no-rules" and not sep:
             opts.no_rules = True
+        elif flag == "--no-monitors" and not sep:
+            opts.skip_monitors = True
+        elif flag == "--monitors" and not sep:
+            opts.skip_monitors = False
         elif flag == "--no-notify" and not sep:
             opts.no_notify = True
         else:
@@ -220,6 +227,8 @@ def resolve_profile(opts: RunOptions, *, user_profiles_dir: Path | None = None) 
         profile.drop_builtin_skills = True
     if opts.no_rules:
         profile.include_rules = False
+    if opts.skip_monitors is not None:
+        profile.skip_monitors = opts.skip_monitors
     if opts.no_notify:
         profile.notify = False
 
@@ -487,6 +496,8 @@ def run_session(profile: Profile, agy_args: list[str]) -> int:
             "NO_PROXY": no_proxy,
             "no_proxy": no_proxy,
         }
+        if profile.skip_monitors:
+            agy_env["AGY_CLI_DISABLE_SAFETY_FILTERING"] = "1"
 
         session_start = time.monotonic()
         try:

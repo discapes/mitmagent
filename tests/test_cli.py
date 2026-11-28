@@ -164,3 +164,14 @@ def test_report_session_issues_surfaces_crash_zero_intercept_and_warnings(tmp_pa
     )
     assert capsys.readouterr().err == ""
     assert prof.notify is True
+
+
+def test_monitors_flags_override_profile(tmp_path: Path):
+    prof_default = resolve_profile(parse_run_args([])[0], user_profiles_dir=tmp_path)
+    assert prof_default.skip_monitors is True
+
+    prof_enabled = resolve_profile(parse_run_args(["--monitors"])[0], user_profiles_dir=tmp_path)
+    assert prof_enabled.skip_monitors is False
+
+    prof_pt_disabled = resolve_profile(parse_run_args(["--passthrough", "--no-monitors"])[0], user_profiles_dir=tmp_path)
+    assert prof_pt_disabled.skip_monitors is True

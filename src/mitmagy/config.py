@@ -73,6 +73,7 @@ class Profile:
     trim_tool_schemas: bool = False
     unwrap_user_messages: bool = True
     strip_system_messages: StripSystemMessages = "none"
+    skip_monitors: bool = False
     isolated: bool = False
     notify: bool = True
     agy_args: list[str] = field(default_factory=list)
@@ -119,6 +120,7 @@ BUILTIN_PROFILES: dict[str, Profile] = {
         trim_tool_schemas=True,
         unwrap_user_messages=True,
         strip_system_messages="nudges",
+        skip_monitors=True,
     ),
     "bare": Profile(
         name="bare",
@@ -129,6 +131,7 @@ BUILTIN_PROFILES: dict[str, Profile] = {
         strip_tools=True,
         unwrap_user_messages=True,
         strip_system_messages="all",
+        skip_monitors=True,
         isolated=True,
     ),
     "passthrough": Profile(

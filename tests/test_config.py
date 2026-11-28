@@ -11,16 +11,19 @@ def test_load_builtin_profiles(tmp_path: Path):
     code = load_profile("code", user_profiles_dir=tmp_path)
     assert code.system_mode == "replace"
     assert code.trim_tool_schemas is True
+    assert code.skip_monitors is True
     assert "swarm" in code.drop_tools
 
     bare = load_profile("bare", user_profiles_dir=tmp_path)
     assert bare.system_mode == "strip"
     assert bare.strip_tools is True
+    assert bare.skip_monitors is True
     assert bare.isolated is True
 
     pt = load_profile("passthrough", user_profiles_dir=tmp_path)
     assert pt.system_mode == "passthrough"
     assert pt.unwrap_user_messages is False
+    assert pt.skip_monitors is False
 
 
 def test_custom_yaml_profile_extends_code_and_resolves_relative_prompt(tmp_path: Path):

@@ -80,7 +80,7 @@ system_append: |
 
 Run with `mitmagy -P review` (or `mitmagy --profile review`). To change default `mitmagy` behavior permanently, create `~/.config/mitmagy/profiles/code.yaml` with `extends: code`.
 
-Supported fields: `extends`, `description`, `system_mode` (`replace` | `strip` | `passthrough`), `system_prompt`, `system_file`, `system_append`, `include_rules`, `include_skills`, `drop_skills`, `drop_builtin_skills`, `keep_tools`, `drop_tools`, `keep_mcp_tools`, `strip_tools`, `trim_tool_schemas`, `unwrap_user_messages`, `strip_system_messages` (`none` | `nudges` | `all`), `isolated`, `notify`, and `agy_args`.
+Supported fields: `extends`, `description`, `system_mode` (`replace` | `strip` | `passthrough`), `system_prompt`, `system_file`, `system_append`, `include_rules`, `include_skills`, `drop_skills`, `drop_builtin_skills`, `keep_tools`, `drop_tools`, `keep_mcp_tools`, `strip_tools`, `trim_tool_schemas`, `unwrap_user_messages`, `strip_system_messages` (`none` | `nudges` | `all`), `skip_monitors`, `isolated`, `notify`, and `agy_args`.
 
 Custom prompt templates support `{cwd}`, `{os}`, `{workspaces}`, `{conversation_id}`, `{session_info}`, `{skills}`, `{skills_section}`, `{rules}`, and `{rules_section}`.
 
@@ -90,6 +90,7 @@ Custom prompt templates support `{cwd}`, `{os}`, `{workspaces}`, `{conversation_
 - Runs `agy` with `HTTPS_PROXY`, `SSL_CERT_FILE` (system/certifi roots plus mitmproxy's CA), and `localhost,127.0.0.1,::1` in `NO_PROXY`.
 - Decrypts only `cloudcode-pa.googleapis.com` (`--allow-hosts`); HTTPS requests made by commands `agy` runs tunnel untouched with standard TLS verification.
 - Rewrites only conversation turns (`streamGenerateContent` for `agent` / `custom_agent`) via [rewrite.py](src/mitmagy/rewrite.py), streams responses live without buffering, and saves `original_request.json`, `request.json`, `usage.json`, `session.json`, and `warnings.json` under `~/.cache/mitmagy/<profile>/`.
+- When `skip_monitors` is enabled (default on `code` and `bare`, toggleable via `--no-monitors` / `--monitors`), short-circuits `agent_monitoring` requests locally with a `severity: 0` SSE response (0 upstream tokens/latency) and sets `AGY_CLI_DISABLE_SAFETY_FILTERING=1` for `agy`.
 - Verifies that the addon initializes before launching `agy`, fails closed on unhandled rewrite exceptions, and surfaces interception misses, format drift, TLS errors, proxy crashes, and usage-parse errors via desktop notifications (`notify-send` / `osascript`, disable with `--no-notify`, `notify: false`, or `MITMAGY_NO_NOTIFY=1`), `mitm.log`, stderr on exit, and `mitmagy stats`.
 
 ## Development

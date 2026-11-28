@@ -181,3 +181,49 @@ def test_addon_response_usage_supports_gzip_and_brotli_and_detects_missing_usage
     flow_400.response.status_code = 400
     addon_400.responseheaders(flow_400)
     assert [w["code"] for w in addon_400.tracker.warnings_list()] == ["upstream_rejected_rewritten"]
+
+
+def test_addon_short_circuits_agent_monitoring_when_skip_monitors_enabled(tmp_path: Path):
+    monitor_payload = {
+        "requestId": "agent_monitoring/test-1",
+        "model": "gemini-3.5-flash-lite",
+        "requestType": "agent_monitoring",
+        "request": {"contents": [{"role": "user", "parts": [{"text": "Evaluate step"}]}]},
+    }
+
+    addon = _make_addon(tmp_path)
+    flow = tflow.tflow()
+    flow.request.path = "/v1internal:streamGenerateContent?alt=sse"
+    flow.request.content = json.dumps(monitor_payload).encode("utf-8")
+    addon.request(flow)
+
+    assert flow.response is not None
+    assert flow.response.status_code == 200
+    assert flow.response.headers["content-type"] == "text/event-stream"
+    line = flow.response.content.decode("utf-8").strip()
+    assert line.startswith("data: ")
+    event = json.loads(line[6:])
+    cand = event["response"]["candidates"][0]
+    assert cand["finishReason"] == "STOP"
+    verdict = json.loads(cand["content"]["parts"][0]["text"])
+    assert verdict == {"confidence": 10, "reason": "", "severity": 0}
+    assert addon.tracker.monitors_skipped == 1
+    assert addon.tracker.warnings_list() == []
+    assert not (tmp_path / "original_request.json").exists()
+
+    # When skip_monitors is False (passthrough), monitor requests pass upstream untouched.
+    pt_dir = tmp_path / "pt"
+    pt_dir.mkdir()
+    pt_addon = MitmAgyAddon(
+        profile=BUILTIN_PROFILES["passthrough"],
+        dump=pt_dir,
+        cwd="/work/repo",
+        tracker=SessionTracker(profile="passthrough", dump=pt_dir, status_path=pt_dir / ".session.json", notify=False),
+    )
+    pt_flow = tflow.tflow()
+    pt_flow.request.path = "/v1internal:streamGenerateContent?alt=sse"
+    pt_flow.request.content = json.dumps(monitor_payload).encode("utf-8")
+    pt_addon.request(pt_flow)
+    assert pt_flow.response is None
+    assert pt_addon.tracker.monitors_skipped == 0
+    assert pt_addon.tracker.warnings_list() == []

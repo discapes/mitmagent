@@ -135,6 +135,7 @@ class SessionTracker:
         self._connect_host_set: set[str] = set()
         self.model_requests = 0
         self.chat_requests = 0
+        self.monitors_skipped = 0
         self._warnings: dict[str, dict[str, Any]] = {}
 
     def warnings_list(self) -> list[dict[str, Any]]:
@@ -147,6 +148,7 @@ class SessionTracker:
             "connect_hosts": list(self.connect_hosts),
             "model_requests": self.model_requests,
             "chat_requests": self.chat_requests,
+            "monitors_skipped": self.monitors_skipped,
             "warnings": self.warnings_list(),
         }
 
@@ -182,6 +184,10 @@ class SessionTracker:
         self.chat_requests += 1
         self._flush_status()
         self._flush_warnings()
+
+    def record_monitor_skipped(self) -> None:
+        self.monitors_skipped += 1
+        self._flush_status()
 
     def emit(self, alert: Alert, *, dedup_key: str = "") -> bool:
         """Record, log, and (on first occurrence per session) notify about an alert."""
