@@ -20,6 +20,7 @@ import certifi
 from mitmagy import __version__
 from mitmagy.alerts import Alert, atomic_write_json, format_warning_lines, send_notification
 from mitmagy.config import (
+    BUILTIN_PROFILES,
     MODEL_HOST,
     PACKAGE_DIR,
     Profile,
@@ -50,6 +51,7 @@ Use `--` to forward flags like `--help` directly to `agy`.
 Mode & profile options:
   -P, --profile NAME        Use a built-in or custom YAML profile (default: code)
   --bare                    Bare model mode: zero prompt, zero tools, isolated session
+  --web                     Bare model mode with web search (search_web tool only, isolated session)
   --passthrough             Forward agy requests unmodified while capturing stats/diffs
   --show-config             Print the resolved profile as YAML and exit
 
@@ -86,6 +88,7 @@ General:
 class RunOptions:
     profile: str | None = None
     bare: bool = False
+    web: bool = False
     passthrough: bool = False
     show_config: bool = False
     system: str | None = None
@@ -133,6 +136,8 @@ def parse_run_args(argv: list[str]) -> tuple[RunOptions, list[str]]:
             opts.profile = _take(flag, val)
         elif flag == "--bare" and not sep:
             opts.bare = True
+        elif flag == "--web" and not sep:
+            opts.web = True
         elif flag == "--passthrough" and not sep:
             opts.passthrough = True
         elif flag == "--show-config" and not sep:
@@ -173,7 +178,7 @@ def parse_run_args(argv: list[str]) -> tuple[RunOptions, list[str]]:
 
 def resolve_profile(opts: RunOptions, *, user_profiles_dir: Path | None = None) -> Profile:
     """Resolve base profile from CLI flags and apply any inline overrides."""
-    chosen = [name for name, active in (("bare", opts.bare), ("passthrough", opts.passthrough)) if active]
+    chosen = [name for name, active in (("bare", opts.bare), ("web", opts.web), ("passthrough", opts.passthrough)) if active]
     if opts.profile is not None:
         chosen.append(opts.profile)
     if len(chosen) > 1:
@@ -665,7 +670,7 @@ def main(argv: list[str] | None = None) -> None:
     opts, agy_args = parse_run_args(raw)
     profile = resolve_profile(opts)
     if opts.show_config:
-        base = load_profile(profile.name) if profile.name in ("code", "bare", "passthrough") or (profiles_dir() / f"{profile.name}.yaml").is_file() else None
+        base = load_profile(profile.name) if profile.name in BUILTIN_PROFILES or (profiles_dir() / f"{profile.name}.yaml").is_file() else None
         print(profile.to_yaml(base=base), end="")
         sys.exit(0)
     sys.exit(run_session(profile, agy_args))

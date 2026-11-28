@@ -41,6 +41,10 @@ mitmagy --bare
 mitmagy --bare -c
 mitmagy --bare --system "Answer in one sentence." -p "Explain TLS 1.3 0-RTT"
 
+# Bare model chat with web search: zero system prompt, `search_web` tool only, isolated `-c` history
+mitmagy --web
+mitmagy --web -p "What is the latest Python release?"
+
 # Inline overrides (composable with any profile)
 mitmagy --tools read_file --no-skills --no-rules -p "Audit auth.py for bugs"
 mitmagy --add-tools schedule
@@ -62,7 +66,7 @@ mitmagy path [profile]                # print ~/.cache/mitmagy/<profile>
 
 ## Custom YAML profiles
 
-Save reusable configurations in `~/.config/mitmagy/profiles/<name>.yaml` (or pipe `mitmagy ... --show-config` straight into a file). Profiles inherit via `extends` from built-in presets (`code`, `bare`, `passthrough`) or other user profiles.
+Save reusable configurations in `~/.config/mitmagy/profiles/<name>.yaml` (or pipe `mitmagy ... --show-config` straight into a file). Profiles inherit via `extends` from built-in presets (`code`, `bare`, `web`, `passthrough`) or other user profiles.
 
 ```yaml
 # ~/.config/mitmagy/profiles/review.yaml

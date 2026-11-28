@@ -63,6 +63,18 @@ def test_resolve_profile_conflicting_modes_and_system_flags(tmp_path: Path):
     with pytest.raises(SystemExit, match="only one"):
         resolve_profile(opts, user_profiles_dir=tmp_path)
 
+    opts_bw, _ = parse_run_args(["--bare", "--web"])
+    with pytest.raises(SystemExit, match="only one"):
+        resolve_profile(opts_bw, user_profiles_dir=tmp_path)
+
+    opts_web, agy_args = parse_run_args(["--web", "-p", "latest python"])
+    prof_web = resolve_profile(opts_web, user_profiles_dir=tmp_path)
+    assert prof_web.name == "web"
+    assert prof_web.keep_tools == ["search_web"]
+    assert prof_web.keep_mcp_tools is False
+    assert prof_web.isolated is True
+    assert agy_args == ["-p", "latest python"]
+
     prompt = tmp_path / "p.md"
     prompt.write_text("hi")
     opts_both, _ = parse_run_args(["--system", "a", "--system-file", str(prompt)])

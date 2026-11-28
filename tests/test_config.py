@@ -20,6 +20,17 @@ def test_load_builtin_profiles(tmp_path: Path):
     assert bare.skip_monitors is True
     assert bare.isolated is True
 
+    web = load_profile("web", user_profiles_dir=tmp_path)
+    assert web.system_mode == "strip"
+    assert web.strip_tools is False
+    assert web.keep_tools == ["search_web"]
+    assert web.keep_mcp_tools is False
+    assert web.include_rules is False
+    assert web.include_skills is False
+    assert web.strip_system_messages == "all"
+    assert web.skip_monitors is True
+    assert web.isolated is True
+
     pt = load_profile("passthrough", user_profiles_dir=tmp_path)
     assert pt.system_mode == "passthrough"
     assert pt.unwrap_user_messages is False

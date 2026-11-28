@@ -99,6 +99,7 @@ def _make_request(*, system_text: str = SAMPLE_SYSTEM_PROMPT, user_text: str | N
                             },
                         },
                         {"name": "run_command", "description": "Run shell command.", "parameters": {"type": "OBJECT", "properties": {}}},
+                        {"name": "search_web", "description": "Search the web.", "parameters": {"type": "OBJECT", "properties": {"query": {"type": "STRING"}}}},
                         {"name": "schedule", "description": "Schedule cron.", "parameters": {"type": "OBJECT", "properties": {}}},
                         {"name": "swarm", "description": "Swarm tool.", "parameters": {"type": "OBJECT", "properties": {}}},
                         {"name": "run_workflow", "description": "Workflow tool.", "parameters": {"type": "OBJECT", "properties": {}}},
@@ -136,7 +137,7 @@ def test_code_profile_rewrites_prompt_tools_and_messages():
     assert "automation" not in sys_text
 
     decls = {f["name"]: f for f in req["tools"][0]["functionDeclarations"]}
-    assert set(decls) == {"read_file", "write_file", "edit_file", "run_command", "mcp_postgres_query"}
+    assert set(decls) == {"read_file", "write_file", "edit_file", "run_command", "search_web", "mcp_postgres_query"}
     assert "ArtifactMetadata" not in decls["write_file"]["parameters"]["properties"]
     assert "ArtifactMetadata" not in decls["edit_file"]["parameters"]["properties"]
     assert "ArtifactMetadata" not in decls["write_file"]["description"]
@@ -275,6 +276,17 @@ def test_trim_tool_schema_leaves_unrelated_tools_untouched():
 def test_rewrite_warnings_clean_on_expected_payload():
     _, warnings = rewrite_request_with_warnings(_make_request(), BUILTIN_PROFILES["code"], cwd="/work/repo")
     assert warnings == []
+
+
+def test_web_profile_strips_prompt_and_keeps_only_search_web():
+    body = _make_request()
+    out, warnings = rewrite_request_with_warnings(body, BUILTIN_PROFILES["web"], cwd="/work/repo")
+    assert warnings == []
+    req = out["request"]
+    assert "systemInstruction" not in req
+    tool_names = [f["name"] for g in req["tools"] for f in g.get("functionDeclarations", [])]
+    assert tool_names == ["search_web"]
+    assert req["contents"] == [{"role": "user", "parts": [{"text": "Fix the bug in parser.py"}]}]
 
 
 def test_rewrite_warnings_detect_payload_and_prompt_drift():
