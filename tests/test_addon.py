@@ -9,20 +9,20 @@ from unittest.mock import patch
 import brotli
 from mitmproxy.test import tflow
 
-from mitmagy.addon import MitmAgyAddon, _extract_usage_and_completion
+from mitmagy.addon import ProxyAddon, _extract_usage_and_completion
 from mitmagy.alerts import SessionTracker
 from mitmagy.config import BUILTIN_PROFILES
-from tests.test_rewrite import _make_request
+from test_rewrite import _make_request
 
 
-def _make_addon(tmp_path: Path) -> MitmAgyAddon:
+def _make_addon(tmp_path: Path) -> ProxyAddon:
     tracker = SessionTracker(
         profile="code",
         dump=tmp_path,
         status_path=tmp_path / ".session.json",
         notify=False,
     )
-    return MitmAgyAddon(
+    return ProxyAddon(
         profile=BUILTIN_PROFILES["code"],
         dump=tmp_path,
         cwd="/work/repo",
@@ -83,23 +83,29 @@ def test_addon_tls_failures_emit_errors(tmp_path: Path):
     assert codes == ["tls_failed_client", "tls_failed_server"]
 
 
+def _model_flow():
+    flow = tflow.tflow()
+    flow.request.host = "cloudcode-pa.googleapis.com"
+    return flow
+
+
 def test_addon_request_detects_path_json_and_request_type_misses(tmp_path: Path):
     addon = _make_addon(tmp_path)
 
     # 1. Invalid JSON on streamGenerateContent
-    f_bad_json = tflow.tflow()
+    f_bad_json = _model_flow()
     f_bad_json.request.path = "/v1internal:streamGenerateContent"
     f_bad_json.request.content = b"\x08\x96\x01protobuf"
     addon.request(f_bad_json)
 
     # 2. Chat-like request on renamed endpoint path
-    f_bad_path = tflow.tflow()
+    f_bad_path = _model_flow()
     f_bad_path.request.path = "/v2internal:generateContent"
     f_bad_path.request.content = json.dumps(_make_request()).encode("utf-8")
     addon.request(f_bad_path)
 
     # 3. Chat-like request with unknown requestType
-    f_bad_type = tflow.tflow()
+    f_bad_type = _model_flow()
     f_bad_type.request.path = "/v1internal:streamGenerateContent"
     bad_body = _make_request()
     bad_body["requestType"] = "cli_agent_v2"
@@ -107,7 +113,7 @@ def test_addon_request_detects_path_json_and_request_type_misses(tmp_path: Path)
     addon.request(f_bad_type)
 
     # 4. Small non-chat helper request with another requestType should NOT warn
-    f_helper = tflow.tflow()
+    f_helper = _model_flow()
     f_helper.request.path = "/v1internal:streamGenerateContent"
     f_helper.request.content = json.dumps(
         {
@@ -123,11 +129,11 @@ def test_addon_request_detects_path_json_and_request_type_misses(tmp_path: Path)
 
 def test_addon_fails_closed_when_rewrite_raises(tmp_path: Path):
     addon = _make_addon(tmp_path)
-    flow = tflow.tflow()
+    flow = _model_flow()
     flow.request.path = "/v1internal:streamGenerateContent"
     flow.request.content = json.dumps(_make_request()).encode("utf-8")
 
-    with patch("mitmagy.addon.rewrite_request_with_warnings", side_effect=RuntimeError("boom")):
+    with patch("mitmagy.harnesses.agy.rewrite_request_with_warnings", side_effect=RuntimeError("boom")):
         addon.request(flow)
 
     assert flow.response is not None
@@ -192,7 +198,7 @@ def test_addon_short_circuits_agent_monitoring_when_skip_monitors_enabled(tmp_pa
     }
 
     addon = _make_addon(tmp_path)
-    flow = tflow.tflow()
+    flow = _model_flow()
     flow.request.path = "/v1internal:streamGenerateContent?alt=sse"
     flow.request.content = json.dumps(monitor_payload).encode("utf-8")
     addon.request(flow)
@@ -214,13 +220,13 @@ def test_addon_short_circuits_agent_monitoring_when_skip_monitors_enabled(tmp_pa
     # When skip_monitors is False (passthrough), monitor requests pass upstream untouched.
     pt_dir = tmp_path / "pt"
     pt_dir.mkdir()
-    pt_addon = MitmAgyAddon(
+    pt_addon = ProxyAddon(
         profile=BUILTIN_PROFILES["passthrough"],
         dump=pt_dir,
         cwd="/work/repo",
         tracker=SessionTracker(profile="passthrough", dump=pt_dir, status_path=pt_dir / ".session.json", notify=False),
     )
-    pt_flow = tflow.tflow()
+    pt_flow = _model_flow()
     pt_flow.request.path = "/v1internal:streamGenerateContent?alt=sse"
     pt_flow.request.content = json.dumps(monitor_payload).encode("utf-8")
     pt_addon.request(pt_flow)

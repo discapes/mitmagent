@@ -5,7 +5,7 @@ from pathlib import Path
 
 from mitmagy.config import BUILTIN_PROFILES
 from mitmagy.inspect import format_stats, render_diff_html
-from mitmagy.rewrite import rewrite_request
+from mitmagy.harnesses.agy import rewrite_request
 
 
 def _sample_body() -> dict:

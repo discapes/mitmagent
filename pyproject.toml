@@ -1,7 +1,7 @@
 [project]
 name = "mitmagy"
-version = "0.1.0"
-description = "Run the Antigravity CLI (agy) behind mitmproxy with a lean system prompt, trimmed coding tools, and composable YAML profiles"
+version = "2.0.0"
+description = "Lean coding sessions for Antigravity, Claude Code, and Codex"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [

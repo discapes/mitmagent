@@ -3,7 +3,7 @@ from __future__ import annotations
 import copy
 
 from mitmagy.config import BUILTIN_PROFILES, Profile
-from mitmagy.rewrite import (
+from mitmagy.harnesses.agy import (
     extract_rules,
     extract_skills,
     rewrite_request,

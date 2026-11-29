@@ -4,17 +4,16 @@ from __future__ import annotations
 
 import io
 import os
-from dataclasses import asdict, dataclass, field, fields
+import platform
+from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any, Literal
 
 from ruamel.yaml import YAML
 
-PACKAGE_DIR = Path(__file__).parent
+from mitmagy.harnesses import protocol
 
-# Only Google's Code Assist model endpoint is decrypted. All other HTTPS traffic (including
-# commands run by the coding agent) tunnels untouched with its own TLS verification.
-MODEL_HOST = r"(?:[a-z0-9-]+\.)?cloudcode-pa\.googleapis\.com"
+PACKAGE_DIR = Path(__file__).parent
 
 SystemMode = Literal["replace", "strip", "passthrough"]
 StripSystemMessages = Literal["none", "nudges", "all"]
@@ -46,12 +45,20 @@ def config_dir() -> Path:
     return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "mitmagy"
 
 
-def profiles_dir() -> Path:
-    return config_dir() / "profiles"
+def profiles_dir(harness: str = "agy") -> Path:
+    base = config_dir() / "profiles"
+    return base if harness == "agy" else base / harness
 
 
-def dump_dir(profile_name: str) -> Path:
-    return cache_dir() / profile_name
+def validate_name(name: str) -> str:
+    if not isinstance(name, str) or not name or Path(name).name != name or name in (".", ".."):
+        raise ValueError(f"Invalid profile name: {name!r}")
+    return name
+
+
+def dump_dir(profile_name: str, harness: str = "agy") -> Path:
+    base = cache_dir()
+    return (base if harness == "agy" else base / harness) / validate_name(profile_name)
 
 
 @dataclass
@@ -76,7 +83,23 @@ class Profile:
     skip_monitors: bool = False
     isolated: bool = False
     notify: bool = True
-    agy_args: list[str] = field(default_factory=list)
+    harness_args: list[str] = field(default_factory=list)
+
+    def allows_tool(self, name: str, *, external: bool, alias: str = "") -> bool:
+        names = {name, alias} if alias else {name}
+        if self.strip_tools or names.intersection(self.drop_tools):
+            return False
+        if self.keep_tools is not None and names.intersection(self.keep_tools):
+            return True
+        return self.keep_mcp_tools if external else self.keep_tools is None
+
+    def prompt(self, cwd: str) -> str:
+        text = Path(self.system_file).read_text() if self.system_file else self.system_prompt or ""
+        return text.replace("{cwd}", cwd).replace("{os}", platform.system()).strip()
+
+    def render(self, original: str, cwd: str) -> str:
+        text = original if self.system_mode == "passthrough" else self.prompt(cwd)
+        return "\n\n".join(filter(None, (text, self.system_append)))
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -156,7 +179,47 @@ BUILTIN_PROFILES: dict[str, Profile] = {
     ),
 }
 
-_ALLOWED_PROFILE_KEYS = {f.name for f in fields(Profile)} | {"extends"}
+
+def builtin_profiles(harness: str) -> dict[str, Profile]:
+    if harness == "agy":
+        return BUILTIN_PROFILES
+    adapter = protocol(harness)
+    code = Profile(
+        name="code",
+        description=f"Lean {harness} coding session with project rules, skills and MCP",
+        system_mode="replace",
+        system_prompt="You are a coding agent. Inspect the workspace, "
+        "implement the user's request, and verify your changes.",
+        keep_tools=list(adapter.CORE_TOOLS),
+        trim_tool_schemas=harness == "codex",
+    )
+    bare = Profile(
+        name="bare",
+        description="Minimal prompt and tools, isolated workspace",
+        system_mode="strip",
+        include_rules=False,
+        include_skills=False,
+        strip_tools=True,
+        keep_mcp_tools=False,
+        isolated=True,
+    )
+    profiles = {
+        "code": code,
+        "bare": bare,
+        "passthrough": Profile(name="passthrough", description="Capture native requests"),
+    }
+    if harness == "claude":
+        profiles["web"] = replace(
+            bare,
+            name="web",
+            strip_tools=False,
+            keep_tools=["WebSearch"],
+            description="Isolated web search session",
+        )
+    return profiles
+
+
+_ALLOWED_PROFILE_KEYS = {f.name for f in fields(Profile)} | {"extends", "agy_args"}
 _VALID_SYSTEM_MODES = {"replace", "strip", "passthrough"}
 _VALID_STRIP_SYS_MSGS = {"none", "nudges", "all"}
 
@@ -173,7 +236,9 @@ def _read_yaml(path: Path) -> dict[str, Any]:
 
 def _validate_profile(profile: Profile) -> Profile:
     if profile.system_mode not in _VALID_SYSTEM_MODES:
-        raise ValueError(f"Invalid system_mode {profile.system_mode!r}; expected one of {sorted(_VALID_SYSTEM_MODES)}")
+        raise ValueError(
+            f"Invalid system_mode {profile.system_mode!r}; expected one of {sorted(_VALID_SYSTEM_MODES)}"
+        )
     if profile.strip_system_messages not in _VALID_STRIP_SYS_MSGS:
         raise ValueError(
             f"Invalid strip_system_messages {profile.strip_system_messages!r}; "
@@ -195,30 +260,50 @@ def load_profile(
     name: str,
     *,
     user_profiles_dir: Path | None = None,
+    harness: str = "agy",
     _stack: tuple[str, ...] = (),
     _builtin_only: bool = False,
 ) -> Profile:
     """Load a built-in or user YAML profile, resolving `extends` inheritance."""
+    validate_name(name)
+    presets = builtin_profiles(harness)
     if not _builtin_only and name in _stack:
         chain = " -> ".join([*_stack, name])
         raise ValueError(f"Cyclic profile inheritance: {chain}")
 
-    pdir = user_profiles_dir if user_profiles_dir is not None else profiles_dir()
+    pdir = user_profiles_dir if user_profiles_dir is not None else profiles_dir(harness)
     yaml_path = pdir / f"{name}.yaml"
 
     if not _builtin_only and yaml_path.is_file():
         raw = _read_yaml(yaml_path)
-        unknown = sorted(set(raw) - _ALLOWED_PROFILE_KEYS)
+        allowed = _ALLOWED_PROFILE_KEYS
+        if harness != "agy":
+            allowed = allowed - {
+                "agy_args",
+                "unwrap_user_messages",
+                "strip_system_messages",
+                "drop_skills",
+                "drop_builtin_skills",
+                "skip_monitors",
+            }
+        if harness == "claude":
+            allowed = allowed - {"trim_tool_schemas"}
+        unknown = sorted(set(raw) - allowed)
         if unknown:
             raise ValueError(f"Unknown key(s) in {yaml_path}: {', '.join(unknown)}")
 
+        if "agy_args" in raw:
+            if harness != "agy" or "harness_args" in raw:
+                raise ValueError("Use harness_args for the selected harness")
+            raw["harness_args"] = raw.pop("agy_args")
         parent_name = raw.pop("extends", None)
         if parent_name is not None:
             parent = load_profile(
                 parent_name,
                 user_profiles_dir=pdir,
+                harness=harness,
                 _stack=(*_stack, name),
-                _builtin_only=(parent_name == name and parent_name in BUILTIN_PROFILES),
+                _builtin_only=(parent_name == name and parent_name in presets),
             )
             merged = parent.to_dict()
         else:
@@ -234,16 +319,16 @@ def load_profile(
         merged["name"] = name
         return _validate_profile(Profile.from_dict(merged))
 
-    if name in BUILTIN_PROFILES:
-        return Profile.from_dict(BUILTIN_PROFILES[name].to_dict())
+    if name in presets:
+        return Profile.from_dict(presets[name].to_dict())
 
-    available = ", ".join(list_profile_names(user_profiles_dir=pdir))
+    available = ", ".join(list_profile_names(user_profiles_dir=pdir, harness=harness))
     raise KeyError(f"Unknown profile {name!r}. Available profiles: {available}")
 
 
-def list_profile_names(*, user_profiles_dir: Path | None = None) -> list[str]:
-    pdir = user_profiles_dir if user_profiles_dir is not None else profiles_dir()
-    names = list(BUILTIN_PROFILES)
+def list_profile_names(*, user_profiles_dir: Path | None = None, harness: str = "agy") -> list[str]:
+    pdir = user_profiles_dir if user_profiles_dir is not None else profiles_dir(harness)
+    names = list(builtin_profiles(harness))
     if pdir.is_dir():
         for p in sorted(pdir.glob("*.yaml")):
             if p.stem not in names:
@@ -251,46 +336,31 @@ def list_profile_names(*, user_profiles_dir: Path | None = None) -> list[str]:
     return names
 
 
-def list_profiles(*, user_profiles_dir: Path | None = None) -> list[tuple[Profile, str]]:
+def list_profiles(*, user_profiles_dir: Path | None = None, harness: str = "agy") -> list[tuple[Profile, str]]:
     """Return `(profile, source)` pairs where source is 'built-in', 'override', or 'custom'."""
-    pdir = user_profiles_dir if user_profiles_dir is not None else profiles_dir()
+    pdir = user_profiles_dir if user_profiles_dir is not None else profiles_dir(harness)
     result: list[tuple[Profile, str]] = []
-    for name in list_profile_names(user_profiles_dir=pdir):
+    for name in list_profile_names(user_profiles_dir=pdir, harness=harness):
         has_file = (pdir / f"{name}.yaml").is_file()
-        in_builtin = name in BUILTIN_PROFILES
+        in_builtin = name in builtin_profiles(harness)
         source = "override" if (has_file and in_builtin) else ("custom" if has_file else "built-in")
-        result.append((load_profile(name, user_profiles_dir=pdir), source))
+        result.append((load_profile(name, user_profiles_dir=pdir, harness=harness), source))
     return result
 
 
-def scaffold_profile(name: str, *, extends: str = "code", user_profiles_dir: Path | None = None) -> Path:
+def scaffold_profile(
+    name: str, *, extends: str = "code", user_profiles_dir: Path | None = None, harness: str = "agy"
+) -> Path:
     """Create a starter YAML profile in the user's profiles directory."""
-    pdir = user_profiles_dir if user_profiles_dir is not None else profiles_dir()
-    if extends not in BUILTIN_PROFILES and not (pdir / f"{extends}.yaml").is_file():
+    pdir = user_profiles_dir if user_profiles_dir is not None else profiles_dir(harness)
+    validate_name(name)
+    validate_name(extends)
+    if extends not in builtin_profiles(harness) and not (pdir / f"{extends}.yaml").is_file():
         raise KeyError(f"Base profile {extends!r} does not exist")
     pdir.mkdir(parents=True, exist_ok=True)
     target = pdir / f"{name}.yaml"
     if target.exists():
         raise FileExistsError(f"Profile already exists: {target}")
-    template = f"""# mitmagy profile: run with `mitmagy --profile {name}`
-extends: {extends}
-description: Custom profile based on {extends}
-
-# Uncomment and adjust any settings you want to override:
-# system_file: ./{name}.md
-# system_append: |
-#   Extra instructions appended to the system prompt.
-# drop_builtin_skills: true
-# keep_tools:
-#   - read_file
-#   - edit_file
-#   - write_file
-#   - run_command
-#   - manage_task
-#   - search_web
-#   - ask_question
-# keep_mcp_tools: true
-# agy_args: []
-"""
+    template = f"extends: {extends}\ndescription: Custom {harness} profile based on {extends}\n"
     target.write_text(template)
     return target

@@ -11,7 +11,9 @@ from pathlib import Path
 from typing import Any
 
 from mitmagy.alerts import format_warning_lines
+from mitmagy.capture import latest_run
 from mitmagy.config import dump_dir
+from mitmagy.harnesses import RequestView, agy, claude, codex
 
 _TOKEN_RE = re.compile(r"\n|[^\n]+?(?:(?<=[.!?])(?= )|(?=\n)|$)")
 
@@ -27,33 +29,24 @@ class PayloadStats:
     model: str
 
 
-def _system_text(req: dict[str, Any]) -> str:
-    return "".join(p.get("text", "") for p in req.get("systemInstruction", {}).get("parts", []))
-
-
-def _tool_map(req: dict[str, Any]) -> dict[str, str]:
-    return {
-        f["name"]: json.dumps(f, indent=2, ensure_ascii=False)
-        for group in req.get("tools", [])
-        for f in group.get("functionDeclarations", [])
-    }
+def _view(body: dict) -> RequestView:
+    if "request" in body:
+        return agy.view(body)
+    if "messages" in body:
+        return claude.view(body)
+    return codex.view(body)
 
 
 def measure_payload(body: dict[str, Any]) -> PayloadStats:
-    req = body.get("request", {})
-    sys_text = _system_text(req)
-    tools = [f for g in req.get("tools", []) for f in g.get("functionDeclarations", [])]
-    tools_chars = len(json.dumps(req.get("tools", []), ensure_ascii=False)) if tools else 0
-    contents_chars = len(json.dumps(req.get("contents", []), ensure_ascii=False))
-    total_chars = len(json.dumps(req, ensure_ascii=False))
+    view = _view(body)
     return PayloadStats(
-        total_chars=total_chars,
-        system_chars=len(sys_text),
-        tools_chars=tools_chars,
-        tool_count=len(tools),
-        tool_names=[t.get("name", "") for t in tools],
-        contents_chars=contents_chars,
-        model=str(body.get("model", "")),
+        len(json.dumps(body.get("request", body), ensure_ascii=False)),
+        len(view.system),
+        len(json.dumps(list(view.tools.values()), ensure_ascii=False)) if view.tools else 0,
+        len(view.tools),
+        list(view.tools),
+        len(json.dumps(view.messages, ensure_ascii=False)),
+        str(body.get("model", "")),
     )
 
 
@@ -70,12 +63,21 @@ def load_captured(
     profile: str,
     *,
     base_dump: Path | None = None,
+    baseline: Path | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any] | None, dict[str, Any] | None]:
-    d = base_dump if base_dump is not None else dump_dir(profile)
-    orig_path = d / "original_request.json"
+    d = base_dump if base_dump is not None else latest_run(dump_dir(profile))
+    orig_path = baseline / "request.json" if baseline else d / "original_request.json"
     sent_path = d / "request.json"
+    if baseline and not orig_path.is_file():
+        raise FileNotFoundError(f"No baseline request at {orig_path}")
     if not orig_path.is_file() or not sent_path.is_file():
-        hint = "mitmagy" if profile == "code" else (f"mitmagy --{profile}" if profile in ("bare", "passthrough") else f"mitmagy --profile {profile}")
+        hint = (
+            "mitmagy"
+            if profile == "code"
+            else (
+                f"mitmagy --{profile}" if profile in ("bare", "passthrough") else f"mitmagy --profile {profile}"
+            )
+        )
         raise FileNotFoundError(f"No captured requests in {d}. Run `{hint}` first.")
     original = json.loads(orig_path.read_text())
     sent = json.loads(sent_path.read_text())
@@ -102,7 +104,7 @@ def _format_usage_line(label: str, data: dict[str, Any]) -> str:
 
 
 def load_warnings(profile: str, *, base_dump: Path | None = None) -> list[dict[str, Any]]:
-    d = base_dump if base_dump is not None else dump_dir(profile)
+    d = base_dump if base_dump is not None else latest_run(dump_dir(profile))
     path = d / "warnings.json"
     if not path.is_file():
         return []
@@ -113,8 +115,8 @@ def load_warnings(profile: str, *, base_dump: Path | None = None) -> list[dict[s
     return [item for item in data if isinstance(item, dict)] if isinstance(data, list) else []
 
 
-def format_stats(profile: str, *, base_dump: Path | None = None) -> str:
-    original, sent, usage, session = load_captured(profile, base_dump=base_dump)
+def format_stats(profile: str, *, base_dump: Path | None = None, baseline: Path | None = None) -> str:
+    original, sent, usage, session = load_captured(profile, base_dump=base_dump, baseline=baseline)
     warnings = load_warnings(profile, base_dump=base_dump)
     before = measure_payload(original)
     after = measure_payload(sent)
@@ -131,6 +133,16 @@ def format_stats(profile: str, *, base_dump: Path | None = None) -> str:
         f"{'Messages':<18} {before.contents_chars:>10,d} {after.contents_chars:>10,d} {_pct_delta(before.contents_chars, after.contents_chars):>9}",
         f"{'Total request':<18} {before.total_chars:>10,d} {after.total_chars:>10,d} {_pct_delta(before.total_chars, after.total_chars):>9}",
     ]
+    if "messages" in sent and baseline is None:
+        lines = [
+            lines[0],
+            "",
+            f"System prompt: {after.system_chars:,d} chars",
+            f"Tools: {after.tools_chars:,d} chars",
+            f"Messages: {after.contents_chars:,d} chars",
+            f"Total request: {after.total_chars:,d} chars",
+            "Claude builds the lean request natively. Use --against passthrough to compare captures.",
+        ]
     if after.tool_names:
         lines.append(f"\nKept tools ({len(after.tool_names)}): {', '.join(after.tool_names)}")
     if dropped:
@@ -160,20 +172,25 @@ def _diff_html(old: str, new: str) -> str:
     return "".join(out)
 
 
-def render_diff_html(profile: str, *, base_dump: Path | None = None) -> str:
-    original, sent, usage, _session = load_captured(profile, base_dump=base_dump)
+def render_diff_html(profile: str, *, base_dump: Path | None = None, baseline: Path | None = None) -> str:
+    original, sent, usage, _session = load_captured(profile, base_dump=base_dump, baseline=baseline)
     before = measure_payload(original)
     after = measure_payload(sent)
-    orig_req, sent_req = original["request"], sent["request"]
-
-    old_tools, new_tools = _tool_map(orig_req), _tool_map(sent_req)
+    old, new = _view(original), _view(sent)
+    old_tools, new_tools = (
+        {k: json.dumps(v, indent=2, ensure_ascii=False) for k, v in view.tools.items()} for view in (old, new)
+    )
     status_order = {"trimmed": 0, "added": 1, "unchanged": 2, "dropped": 3}
     tool_entries = []
     for name in old_tools | new_tools:
         status = (
             "dropped"
             if name not in new_tools
-            else ("added" if name not in old_tools else ("trimmed" if old_tools[name] != new_tools[name] else "unchanged"))
+            else (
+                "added"
+                if name not in old_tools
+                else ("trimmed" if old_tools[name] != new_tools[name] else "unchanged")
+            )
         )
         tool_entries.append((status_order[status], name, status))
     tool_entries.sort(key=lambda item: item[0])
@@ -181,29 +198,14 @@ def render_diff_html(profile: str, *, base_dump: Path | None = None) -> str:
     tool_sections = [
         f'<details class="tool" {"open" if status in ("trimmed", "added") else ""}>'
         f'<summary>{html.escape(name)} <span class="badge {status}">{status}</span></summary>'
-        f'<pre>{_diff_html(old_tools.get(name, ""), new_tools.get(name, ""))}</pre>'
+        f"<pre>{_diff_html(old_tools.get(name, ''), new_tools.get(name, ''))}</pre>"
         f"</details>"
         for _, name, status in tool_entries
     ]
 
-    old_msgs = "\n\n---\n\n".join(
-        p["text"]
-        for m in orig_req.get("contents", [])
-        if m.get("role") == "user"
-        for p in m.get("parts", [])
-        if isinstance(p, dict) and isinstance(p.get("text"), str)
-    )
-    new_msgs = "\n\n---\n\n".join(
-        p["text"]
-        for m in sent_req.get("contents", [])
-        if m.get("role") == "user"
-        for p in m.get("parts", [])
-        if isinstance(p, dict) and isinstance(p.get("text"), str)
-    )
+    old_msgs, new_msgs = old.user_text, new.user_text
     messages_section = (
-        f"<h2>User messages</h2>\n<pre>{_diff_html(old_msgs, new_msgs)}</pre>"
-        if old_msgs != new_msgs
-        else ""
+        f"<h2>User messages</h2>\n<pre>{_diff_html(old_msgs, new_msgs)}</pre>" if old_msgs != new_msgs else ""
     )
 
     usage_cell = (
@@ -212,6 +214,11 @@ def render_diff_html(profile: str, *, base_dump: Path | None = None) -> str:
         else ""
     )
 
+    comparison = (
+        "Claude builds the lean request natively. Use --against passthrough to compare captures."
+        if "messages" in sent and baseline is None
+        else "Captured request comparison."
+    )
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>mitmagy diff ({html.escape(profile)})</title>
@@ -241,7 +248,7 @@ details.tool summary {{ cursor: pointer; font: 14px/1.4 ui-monospace, "SF Mono",
 .a, .r {{ border-radius: 3px; box-decoration-break: clone; -webkit-box-decoration-break: clone; }}
 </style></head><body><main>
 <h1>mitmagy: {html.escape(profile)}</h1>
-<p>Original agy request compared with rewritten request: <span class="a">added</span>, <span class="r">removed</span>.</p>
+<p>{comparison} <span class="a">added</span>, <span class="r">removed</span>.</p>
 <div class="summary">
   <div><span>Total request</span><strong>{before.total_chars:,d} &rarr; {after.total_chars:,d} ({_pct_delta(before.total_chars, after.total_chars)})</strong></div>
   <div><span>System prompt</span><strong>{before.system_chars:,d} &rarr; {after.system_chars:,d} ({_pct_delta(before.system_chars, after.system_chars)})</strong></div>
@@ -249,7 +256,7 @@ details.tool summary {{ cursor: pointer; font: 14px/1.4 ui-monospace, "SF Mono",
   {usage_cell}
 </div>
 <h2>System prompt</h2>
-<pre>{_diff_html(_system_text(orig_req), _system_text(sent_req))}</pre>
+<pre>{_diff_html(old.system, new.system)}</pre>
 <h2>Tools</h2>
 {"".join(tool_sections) if tool_sections else "<p>No tools in request.</p>"}
 {messages_section}

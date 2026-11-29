@@ -4,7 +4,8 @@ from pathlib import Path
 
 import pytest
 
-from mitmagy.cli import _merge_no_proxy, _report_session_issues, _resolve_upstream, parse_run_args, resolve_profile
+from mitmagy.cli import parse_run_args, resolve_profile
+from mitmagy.session import _merge_no_proxy, _report_session_issues, _resolve_upstream
 from mitmagy.config import BUILTIN_PROFILES
 
 
@@ -127,8 +128,8 @@ def test_report_session_issues_surfaces_crash_zero_intercept_and_warnings(tmp_pa
     status_path.write_text(json.dumps({"ready": True, "connect_hosts": [], "chat_requests": 0, "warnings": []}))
     _report_session_issues(
         profile=prof_no_notify,
-        agy_args=[],
-        agy_rc=1,
+        native_args=[],
+        native_rc=1,
         elapsed=5.0,
         proxy_dead_rc=2,
         status_path=status_path,
@@ -140,8 +141,8 @@ def test_report_session_issues_surfaces_crash_zero_intercept_and_warnings(tmp_pa
     # 2. Prompt run (-p) finished 0 with zero chat requests intercepted
     _report_session_issues(
         profile=prof_no_notify,
-        agy_args=["-p", "hi"],
-        agy_rc=0,
+        native_args=["-p", "hi"],
+        native_rc=0,
         elapsed=1.0,
         proxy_dead_rc=None,
         status_path=status_path,
@@ -153,8 +154,8 @@ def test_report_session_issues_surfaces_crash_zero_intercept_and_warnings(tmp_pa
     # 3. Normal interactive session that lasted >=2s with zero connections -> proxy_bypassed
     _report_session_issues(
         profile=prof_no_notify,
-        agy_args=[],
-        agy_rc=0,
+        native_args=[],
+        native_rc=0,
         elapsed=3.5,
         proxy_dead_rc=None,
         status_path=status_path,
@@ -166,8 +167,8 @@ def test_report_session_issues_surfaces_crash_zero_intercept_and_warnings(tmp_pa
     # 4. --help run with 0 connects should stay silent
     _report_session_issues(
         profile=prof_no_notify,
-        agy_args=["--help"],
-        agy_rc=0,
+        native_args=["--help"],
+        native_rc=0,
         elapsed=3.5,
         proxy_dead_rc=None,
         status_path=status_path,
