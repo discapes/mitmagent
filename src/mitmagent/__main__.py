@@ -1,4 +1,4 @@
-from mitmagy.cli import main
+from mitmagent.cli import main
 
 if __name__ == "__main__":
     main()

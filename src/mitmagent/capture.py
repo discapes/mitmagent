@@ -13,8 +13,7 @@ def start_run(directory: Path) -> Path:
 
 
 def latest_run(directory: Path) -> Path:
-    latest = directory / "latest"
-    return latest.resolve() if latest.is_symlink() else directory
+    return (directory / "latest").resolve()
 
 
 def publish_run(run: Path) -> None:

@@ -9,9 +9,10 @@ from unittest.mock import patch
 import brotli
 from mitmproxy.test import tflow
 
-from mitmagy.addon import ProxyAddon, _extract_usage_and_completion
-from mitmagy.alerts import SessionTracker
-from mitmagy.config import BUILTIN_PROFILES
+from mitmagent.addon import ProxyAddon, _extract_usage_and_completion
+from mitmagent.alerts import SessionTracker
+from mitmagent.harnesses import agy
+from mitmagent.harnesses.agy import BUILTIN_PROFILES
 from test_rewrite import _make_request
 
 
@@ -23,6 +24,7 @@ def _make_addon(tmp_path: Path) -> ProxyAddon:
         notify=False,
     )
     return ProxyAddon(
+        harness="agy",
         profile=BUILTIN_PROFILES["code"],
         dump=tmp_path,
         cwd="/work/repo",
@@ -133,13 +135,13 @@ def test_addon_fails_closed_when_rewrite_raises(tmp_path: Path):
     flow.request.path = "/v1internal:streamGenerateContent"
     flow.request.content = json.dumps(_make_request()).encode("utf-8")
 
-    with patch("mitmagy.harnesses.agy.rewrite_request_with_warnings", side_effect=RuntimeError("boom")):
+    with patch("mitmagent.harnesses.agy.rewrite_request_with_warnings", side_effect=RuntimeError("boom")):
         addon.request(flow)
 
     assert flow.response is not None
     assert flow.response.status_code == 400
     payload = json.loads(flow.response.content)
-    assert "[mitmagy]" in payload["error"]["message"]
+    assert "[mitmagent]" in payload["error"]["message"]
     assert [w["code"] for w in addon.tracker.warnings_list()] == ["rewrite_error"]
 
 
@@ -149,11 +151,11 @@ def test_addon_response_usage_supports_gzip_and_brotli_and_detects_missing_usage
         '"usageMetadata": {"promptTokenCount": 500, "candidatesTokenCount": 25}}}\n\n'
     ).encode("utf-8")
 
-    usage_gz, completed_gz = _extract_usage_and_completion(gzip.compress(sse_with_usage), "gzip")
+    usage_gz, completed_gz = _extract_usage_and_completion(gzip.compress(sse_with_usage), "gzip", agy)
     assert usage_gz == {"promptTokenCount": 500, "candidatesTokenCount": 25}
     assert completed_gz is True
 
-    usage_br, completed_br = _extract_usage_and_completion(brotli.compress(sse_with_usage), "br")
+    usage_br, completed_br = _extract_usage_and_completion(brotli.compress(sse_with_usage), "br", agy)
     assert usage_br == {"promptTokenCount": 500, "candidatesTokenCount": 25}
     assert completed_br is True
 
@@ -161,7 +163,7 @@ def test_addon_response_usage_supports_gzip_and_brotli_and_detects_missing_usage
 
     # Completed 200 stream without usageMetadata triggers usage_missing
     flow_missing = tflow.tflow(resp=True)
-    flow_missing.metadata["mitmagy"] = True
+    flow_missing.metadata["mitmagent"] = True
     flow_missing.response.status_code = 200
     flow_missing.response.headers["content-encoding"] = ""
     addon.responseheaders(flow_missing)
@@ -172,7 +174,7 @@ def test_addon_response_usage_supports_gzip_and_brotli_and_detects_missing_usage
     # Aborted/incomplete 200 stream without finishReason does NOT false-positive
     addon_abort = _make_addon(tmp_path)
     flow_abort = tflow.tflow(resp=True)
-    flow_abort.metadata["mitmagy"] = True
+    flow_abort.metadata["mitmagent"] = True
     flow_abort.response.status_code = 200
     addon_abort.responseheaders(flow_abort)
     flow_abort.response.stream(b'data: {"response": {"candidates": [{"content": {"parts": [{"text": "hi"}]}}]}}\n\n')
@@ -182,8 +184,8 @@ def test_addon_response_usage_supports_gzip_and_brotli_and_detects_missing_usage
     # Upstream HTTP 400 on a rewritten request triggers upstream_rejected_rewritten
     addon_400 = _make_addon(tmp_path)
     flow_400 = tflow.tflow(resp=True)
-    flow_400.metadata["mitmagy"] = True
-    flow_400.metadata["mitmagy_rewritten"] = True
+    flow_400.metadata["mitmagent"] = True
+    flow_400.metadata["mitmagent_rewritten"] = True
     flow_400.response.status_code = 400
     addon_400.responseheaders(flow_400)
     assert [w["code"] for w in addon_400.tracker.warnings_list()] == ["upstream_rejected_rewritten"]
@@ -221,6 +223,7 @@ def test_addon_short_circuits_agent_monitoring_when_skip_monitors_enabled(tmp_pa
     pt_dir = tmp_path / "pt"
     pt_dir.mkdir()
     pt_addon = ProxyAddon(
+        harness="agy",
         profile=BUILTIN_PROFILES["passthrough"],
         dump=pt_dir,
         cwd="/work/repo",

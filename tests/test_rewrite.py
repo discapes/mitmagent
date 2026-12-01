@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import copy
 
-from mitmagy.config import BUILTIN_PROFILES, Profile
-from mitmagy.harnesses.agy import (
+from mitmagent.harnesses.agy import BUILTIN_PROFILES, Profile
+from mitmagent.harnesses.agy import (
     extract_rules,
     extract_skills,
     rewrite_request,
@@ -126,12 +126,12 @@ def test_code_profile_rewrites_prompt_tools_and_messages():
     assert "<slash_commands>" not in sys_text
     assert "Command Working Directory: /work/repo" in sys_text
     assert "- /work/shared" in sys_text
-    assert "Conversation ID: conv-123" in sys_text
+    assert "Conversation ID" not in sys_text
     assert "Always write simple code." in sys_text
     assert "Run pytest before committing." in sys_text
 
     assert "my-skill" in sys_text
-    assert "antigravity-guide" in sys_text
+    assert "antigravity-guide" not in sys_text
     assert "swarm_pane" not in sys_text
     assert "run-workflow" not in sys_text
     assert "automation" not in sys_text
@@ -340,3 +340,12 @@ def test_rewrite_warnings_detect_unrecognized_and_missed_tools():
     _, warnings = rewrite_request_with_warnings(body, prof, cwd="/work/repo")
     codes = {w.code for w in warnings}
     assert {"unrecognized_tool_names", "keep_tools_missed"} <= codes
+
+
+def test_new_native_tool_requires_explicit_opt_in():
+    body = _make_request()
+    body["request"]["tools"][0]["functionDeclarations"].append({"name": "new_builtin"})
+    sent = rewrite_request(body, BUILTIN_PROFILES["code"], cwd="/work/repo")
+    kept = {d["name"] for d in sent["request"]["tools"][0]["functionDeclarations"]}
+    assert "new_builtin" not in kept
+    assert "mcp_postgres_query" in kept

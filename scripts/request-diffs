@@ -1,0 +1,248 @@
+#!/usr/bin/env python3
+"""Capture interactive baseline vs lean requests for agy, Claude Code, and Codex."""
+
+from __future__ import annotations
+
+import fcntl
+import os
+import pty
+import re
+import select
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+from pathlib import Path
+
+PROMPT = "Reply with the single word READY."
+TIMEOUT_S = 90.0
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)")
+
+
+def _cache_dir() -> Path:
+    return Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "mitmagent"
+
+
+def _latest_target(harness: str, profile: str) -> Path | None:
+    link = _cache_dir() / harness / profile / "latest"
+    return link.resolve() if link.exists() else None
+
+
+def _build_bwrap_mounts(run: Path) -> list[str]:
+    home = Path.home()
+    codex = Path(os.environ.get("CODEX_HOME") or home / ".codex")
+    claude = Path(os.environ.get("CLAUDE_CONFIG_DIR") or home / ".claude")
+    blank = run / "blank"
+    empty = run / "empty"
+    blank.touch()
+    empty.mkdir()
+
+    mounts: list[str] = []
+    seen: set[Path] = set()
+
+    def mask(src: Path, target: Path) -> None:
+        if not target.exists():
+            return
+        resolved = target.resolve()
+        if resolved in seen:
+            return
+        seen.add(resolved)
+        mounts.extend(["--ro-bind", str(src), str(resolved)])
+
+    for f in (
+        codex / "AGENTS.md",
+        codex / "AGENTS.override.md",
+        claude / "CLAUDE.md",
+        home / ".gemini" / "AGENTS.md",
+    ):
+        mask(blank, f)
+
+    # Mask personal skill directories while leaving Claude's synced/ and Codex's .system/ visible.
+    for parent in (home / ".gemini" / "config" / "skills", home / ".agents" / "skills", claude / "skills"):
+        if parent.is_dir():
+            for child in sorted(parent.iterdir()):
+                if child.is_dir() and child.name != "synced":
+                    mask(empty, child)
+
+    if (codex / "skills").is_dir():
+        for child in sorted((codex / "skills").iterdir()):
+            if child.is_dir() and not child.name.startswith("."):
+                mask(empty, child)
+
+    return mounts
+
+
+def _run_interactive(
+    cmd: list[str],
+    *,
+    cwd: Path,
+    harness: str,
+    profile: str,
+) -> None:
+    prev_latest = _latest_target(harness, profile)
+    env = {k: v for k, v in os.environ.items() if k != "MITMAGENT_PROFILE"}
+    env["TERM"] = "xterm-256color"
+
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        env=env,
+        stdin=slave,
+        stdout=slave,
+        stderr=slave,
+        start_new_session=True,
+    )
+    os.close(slave)
+
+    buf = bytearray()
+    start = time.monotonic()
+    last_output = start
+    last_trust_ack = 0.0
+
+    def _send(data: bytes) -> None:
+        try:
+            os.write(master, data)
+        except OSError:
+            pass
+
+    try:
+        while True:
+            now = time.monotonic()
+            if now - start > TIMEOUT_S:
+                tail = buf[-1500:].decode("utf-8", errors="replace")
+                raise TimeoutError(f"Timed out capturing {harness}/{profile}. Last output:\n{tail}")
+
+            # Check if a fresh run has completed its first turn.
+            cur_latest = _latest_target(harness, profile)
+            if cur_latest is not None and cur_latest != prev_latest:
+                if (cur_latest / "request.json").is_file() and (cur_latest / "usage.json").is_file():
+                    time.sleep(0.5)
+                    break
+
+            rlist, _, _ = select.select([master], [], [], 0.1)
+            if rlist:
+                try:
+                    chunk = os.read(master, 4096)
+                except OSError:
+                    chunk = b""
+                if chunk:
+                    buf.extend(chunk)
+                    last_output = now
+                    # Reply to terminal cursor-position queries so TUIs don't stall waiting for a reply.
+                    if b"\x1b[6n" in chunk:
+                        _send(b"\x1b[1;1R")
+                    if b"\x1b[c" in chunk or b"\x1b[0c" in chunk:
+                        _send(b"\x1b[?62;c")
+
+            if proc.poll() is not None:
+                # Give a brief moment for usage.json to flush if it exited on its own.
+                cur_latest = _latest_target(harness, profile)
+                if cur_latest is not None and cur_latest != prev_latest and (cur_latest / "request.json").is_file():
+                    break
+                tail = buf[-1500:].decode("utf-8", errors="replace")
+                raise RuntimeError(f"{harness}/{profile} exited early (rc={proc.returncode}). Output:\n{tail}")
+
+            text_lower = _ANSI_RE.sub(" ", buf[-6000:].decode("utf-8", errors="replace")).lower()
+            text_compact = re.sub(r"\s+", " ", text_lower)
+            # Accept workspace trust prompts in fresh repos once the dialog settles.
+            if (
+                now - last_output >= 0.5
+                and now - last_trust_ack >= 2.0
+                and any(
+                    phrase in text_compact
+                    for phrase in (
+                        "trust and continue",
+                        "trust this folder",
+                        "trustthisfolder",
+                        "trust the files",
+                        "trust this directory",
+                        "yes, i trust",
+                        "yes,itrust",
+                        "yes, proceed",
+                    )
+                )
+            ):
+                if "no, exit" in text_compact or "no,exit" in text_compact:
+                    _send(b"\x1b[B")
+                    time.sleep(0.1)
+                _send(b"\r")
+                last_trust_ack = now
+                last_output = now
+                continue
+    finally:
+        # Cleanly terminate the TUI so mitmagent's launcher runs finish_run().
+        if proc.poll() is None:
+            _send(b"\x03")
+            time.sleep(0.2)
+            _send(b"\x04")
+            try:
+                proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+        os.close(master)
+
+
+def main() -> None:
+    os.umask(0o077)
+    repo = Path(__file__).resolve().parent.parent
+    agent = shutil.which("mitmagent")
+    if not agent:
+        raise SystemExit("mitmagent not found on PATH")
+
+    root = Path.home() / ".agents" / "mitmagent-reports"
+    root.mkdir(parents=True, exist_ok=True)
+    run = Path(tempfile.mkdtemp(prefix="run-", dir=root))
+    workspace = root / "workspace"
+    try:
+        shutil.rmtree(workspace, ignore_errors=True)
+        workspace.mkdir()
+        mounts = _build_bwrap_mounts(run)
+
+        subprocess.run(["git", "init", "-q", "-b", "master"], cwd=workspace, check=True)
+        subprocess.run(["git", "config", "user.name", "Example Developer"], cwd=workspace, check=True)
+        subprocess.run(["git", "config", "user.email", "dev@example.com"], cwd=workspace, check=True)
+
+        launch = ["bwrap", "--bind", "/", "/", *mounts, "--", agent]
+
+        sessions = [
+            ("agy", "passthrough", [*launch, "--passthrough", "agy", "-i", PROMPT]),
+            ("agy", "code", [*launch, "agy", "-i", PROMPT]),
+            ("codex", "passthrough", [*launch, "--passthrough", "codex", PROMPT]),
+            ("codex", "code", [*launch, "codex", PROMPT]),
+            ("claude", "passthrough", [*launch, "--passthrough", "claude", PROMPT]),
+            ("claude", "code", [*launch, "claude", PROMPT]),
+        ]
+        for harness, profile, cmd in sessions:
+            print(f"Capturing interactive {harness} ({profile})...", flush=True)
+            _run_interactive(cmd, cwd=workspace, harness=harness, profile=profile)
+
+        for harness in ("agy", "codex", "claude"):
+            diff_cmd = [
+                agent,
+                "diff",
+                harness,
+                "--against",
+                "passthrough",
+                "-o",
+                str(repo / "docs" / f"{harness}-diff.html"),
+            ]
+            subprocess.run(diff_cmd, check=True)
+    finally:
+        shutil.rmtree(run, ignore_errors=True)
+        shutil.rmtree(workspace, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()

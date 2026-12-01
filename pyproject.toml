@@ -1,5 +1,5 @@
 [project]
-name = "mitmagy"
+name = "mitmagent"
 version = "2.0.0"
 description = "Lean coding sessions for Antigravity, Claude Code, and Codex"
 readme = "README.md"
@@ -11,7 +11,7 @@ dependencies = [
 ]
 
 [project.scripts]
-mitmagy = "mitmagy.cli:main"
+mitmagent = "mitmagent.cli:main"
 
 [dependency-groups]
 dev = [

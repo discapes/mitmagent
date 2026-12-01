@@ -14,15 +14,15 @@ from pathlib import Path
 
 import certifi
 
-from mitmagy.alerts import (
+from mitmagent.alerts import (
     Alert,
     atomic_write_json,
     format_warning_lines,
     send_notification,
 )
-from mitmagy.capture import finish_run, start_run
-from mitmagy.config import PACKAGE_DIR, Profile, data_dir, dump_dir
-from mitmagy.harnesses import protocol
+from mitmagent.capture import finish_run, start_run
+from mitmagent.config import PACKAGE_DIR, Profile, data_dir, dump_dir
+from mitmagent.harnesses import protocol
 
 MITMDUMP = Path(sys.executable).parent / "mitmdump"
 STARTUP_TIMEOUT_S = 15.0
@@ -59,18 +59,18 @@ def _ca_bundle(mitm_ca: Path, bundle: Path, *extra_roots: str | None) -> Path:
 
 
 def _resolve_upstream(env: Mapping[str, str]) -> tuple[str | None, str | None]:
-    """Resolve upstream HTTPS proxy and CA bundle, bypassing any enclosing mitmagy proxy."""
+    """Resolve upstream HTTPS proxy and CA bundle, bypassing any enclosing mitmagent proxy."""
     raw_proxy = env.get("HTTPS_PROXY") or env.get("https_proxy") or ""
-    outer_proxy = env.get("MITMAGY_PROXY", "")
+    outer_proxy = env.get("MITMAGENT_PROXY", "")
     if raw_proxy and outer_proxy and raw_proxy == outer_proxy:
-        upstream = env.get("MITMAGY_UPSTREAM_PROXY") or None
+        upstream = env.get("MITMAGENT_UPSTREAM_PROXY") or None
     else:
         upstream = raw_proxy or None
 
     raw_ca = env.get("SSL_CERT_FILE") or ""
-    outer_ca = env.get("MITMAGY_CA_BUNDLE", "")
+    outer_ca = env.get("MITMAGENT_CA_BUNDLE", "")
     if raw_ca and outer_ca and raw_ca == outer_ca:
-        upstream_ca = env.get("MITMAGY_UPSTREAM_SSL_CERT_FILE") or None
+        upstream_ca = env.get("MITMAGENT_UPSTREAM_SSL_CERT_FILE") or None
     else:
         upstream_ca = raw_ca or None
 
@@ -86,12 +86,8 @@ def _merge_no_proxy(existing: str) -> str:
 
 
 def _prepare_isolated_workspace(harness: str) -> Path:
-    workspace = (data_dir() if harness == "agy" else data_dir() / harness) / "bare-workspace"
+    workspace = (data_dir() / harness) / "bare-workspace"
     workspace.mkdir(parents=True, exist_ok=True)
-    # Remove legacy custom-agent definition if present so agy runs as the standard default agent.
-    legacy_agent = workspace / ".agents" / "agents" / "bare.md"
-    if harness == "agy":
-        legacy_agent.unlink(missing_ok=True)
     return workspace
 
 
@@ -111,7 +107,7 @@ def _report_session_issues(
     profile: Profile,
     native_args: list[str],
     native_rc: int,
-    harness: str = "agy",
+    harness: str,
     elapsed: float,
     proxy_dead_rc: int | None,
     status_path: Path,
@@ -146,7 +142,9 @@ def _report_session_issues(
         chat_requests = int(status_data.get("chat_requests", 0))
         connect_hosts = status_data.get("connect_hosts", [])
         has_connects = isinstance(connect_hosts, list) and len(connect_hosts) > 0
-        is_prompt_run = any(a in ("-p", "--prompt") or a.startswith("--prompt=") for a in native_args)
+        is_prompt_run = any(
+            a in ("-p", "--prompt", "--print") or a.startswith(("--prompt=", "--print=")) for a in native_args
+        )
         if harness == "codex":
             is_prompt_run = any(a in ("exec", "e") for a in native_args)
         is_meta_run = any(a in ("-h", "--help", "-v", "--version") for a in native_args)
@@ -165,7 +163,7 @@ def _report_session_issues(
             exit_alerts.append(
                 Alert(
                     code="proxy_bypassed",
-                    title="No traffic reached mitmagy proxy",
+                    title="No traffic reached mitmagent proxy",
                     detail=f"{harness} made no connections through the proxy.",
                 )
             )
@@ -191,7 +189,7 @@ def _report_session_issues(
             pass
 
     if warnings:
-        print(f"\nmitmagy ({profile.name}) recorded {len(warnings)} issue(s):", file=sys.stderr)
+        print(f"\nmitmagent ({profile.name}) recorded {len(warnings)} issue(s):", file=sys.stderr)
         for line in format_warning_lines(warnings):
             print(f"  {line}", file=sys.stderr)
         print(f"  Log: {log_path}", file=sys.stderr)
@@ -203,18 +201,18 @@ def real_binary(harness: str) -> str:
     for directory in os.get_exec_path():
         candidate = Path(directory) / harness
         if candidate.is_file() and os.access(candidate, os.X_OK):
-            if candidate.resolve().name == "mitmagy" or (launcher.is_file() and candidate.samefile(launcher)):
+            if candidate.resolve().name == "mitmagent" or (launcher.is_file() and candidate.samefile(launcher)):
                 continue
             return str(candidate.absolute())
     raise FileNotFoundError(f"native {harness} executable not found on PATH")
 
 
-def run_session(profile: Profile, native_args: list[str], harness: str = "agy") -> int:
+def run_session(profile: Profile, native_args: list[str], harness: str) -> int:
     """Launch the selected CLI through a loopback proxy and propagate its exit status."""
     try:
         binary = real_binary(harness)
     except FileNotFoundError as exc:
-        print(f"mitmagy: {exc}", file=sys.stderr)
+        print(f"mitmagent: {exc}", file=sys.stderr)
         return 127
     if native_args in (["--help"], ["-h"], ["--version"]):
         return subprocess.call([binary, *native_args])
@@ -248,12 +246,12 @@ def run_session(profile: Profile, native_args: list[str], harness: str = "agy") 
     caller_cwd = str(Path.cwd())
     mitm_env = {
         **os.environ,
-        "MITMAGY_HARNESS": harness,
-        "MITMAGY_PUBLISH_RUN": "1",
-        "MITMAGY_DUMP": str(dump),
-        "MITMAGY_CWD": caller_cwd,
-        "MITMAGY_CONFIG": json.dumps(profile.to_dict()),
-        "MITMAGY_STATUS": str(status_path),
+        "MITMAGENT_HARNESS": harness,
+        "MITMAGENT_PUBLISH_RUN": "1",
+        "MITMAGENT_DUMP": str(dump),
+        "MITMAGENT_CWD": caller_cwd,
+        "MITMAGENT_CONFIG": json.dumps(profile.to_dict()),
+        "MITMAGENT_STATUS": str(status_path),
     }
     if upstream is None:
         mitm_env.pop("HTTPS_PROXY", None)
@@ -295,7 +293,7 @@ def run_session(profile: Profile, native_args: list[str], harness: str = "agy") 
                 break
             if proxy.poll() is not None:
                 detail = log_path.read_text().strip() or f"mitmdump exited with code {proxy.returncode}"
-                print(f"mitmagy: proxy failed to start:\n{detail}", file=sys.stderr)
+                print(f"mitmagent: proxy failed to start:\n{detail}", file=sys.stderr)
                 return 1
             now = time.monotonic()
             if is_up:
@@ -304,13 +302,13 @@ def run_session(profile: Profile, native_args: list[str], harness: str = "agy") 
                 elif now - listening_since >= ADDON_READY_GRACE_S:
                     detail = log_path.read_text().strip()
                     print(
-                        f"mitmagy: proxy is listening on 127.0.0.1:{port}, but the mitmagy addon failed to initialize:\n{detail}",
+                        f"mitmagent: proxy is listening on 127.0.0.1:{port}, but the mitmagent addon failed to initialize:\n{detail}",
                         file=sys.stderr,
                     )
                     return 1
             if now >= deadline:
                 detail = log_path.read_text().strip()
-                print(f"mitmagy: timed out waiting for proxy on 127.0.0.1:{port}\n{detail}", file=sys.stderr)
+                print(f"mitmagent: timed out waiting for proxy on 127.0.0.1:{port}\n{detail}", file=sys.stderr)
                 return 1
             time.sleep(0.05)
 
@@ -331,18 +329,18 @@ def run_session(profile: Profile, native_args: list[str], harness: str = "agy") 
             "SSL_CERT_FILE": ca_bundle,
             "NO_PROXY": no_proxy,
             "no_proxy": no_proxy,
-            "MITMAGY_PROXY": proxy_url,
-            "MITMAGY_CA_BUNDLE": ca_bundle,
+            "MITMAGENT_PROXY": proxy_url,
+            "MITMAGENT_CA_BUNDLE": ca_bundle,
         }
         child_env.pop("https_proxy", None)
         if upstream:
-            child_env["MITMAGY_UPSTREAM_PROXY"] = upstream
+            child_env["MITMAGENT_UPSTREAM_PROXY"] = upstream
         else:
-            child_env.pop("MITMAGY_UPSTREAM_PROXY", None)
+            child_env.pop("MITMAGENT_UPSTREAM_PROXY", None)
         if upstream_ca:
-            child_env["MITMAGY_UPSTREAM_SSL_CERT_FILE"] = upstream_ca
+            child_env["MITMAGENT_UPSTREAM_SSL_CERT_FILE"] = upstream_ca
         else:
-            child_env.pop("MITMAGY_UPSTREAM_SSL_CERT_FILE", None)
+            child_env.pop("MITMAGENT_UPSTREAM_SSL_CERT_FILE", None)
         if trust_var:
             child_env[trust_var] = ca_bundle
         cmd = [binary, *adapter.launch(profile, args, child_env, str(child_cwd or caller_cwd))]
@@ -351,7 +349,7 @@ def run_session(profile: Profile, native_args: list[str], harness: str = "agy") 
         try:
             client = subprocess.Popen(cmd, env=child_env, cwd=child_cwd)
         except FileNotFoundError:
-            print(f"mitmagy: unable to launch {binary}", file=sys.stderr)
+            print(f"mitmagent: unable to launch {binary}", file=sys.stderr)
             return 127
 
         while True:

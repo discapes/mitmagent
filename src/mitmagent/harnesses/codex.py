@@ -6,10 +6,11 @@ import copy
 import json
 import re
 from collections.abc import Iterable
+from dataclasses import dataclass, replace
 
-from mitmagy.alerts import Alert
-from mitmagy.config import Profile
-from mitmagy.harnesses import RequestView
+from mitmagent.alerts import Alert
+from mitmagent.config import PACKAGE_DIR, Profile as BaseProfile, coding_presets
+from mitmagent.harnesses import RequestView
 
 CA_ENV = "CODEX_CA_CERTIFICATE"
 HOSTS = r"^(?:chatgpt\.com|api\.openai\.com)(?::443)?$"
@@ -22,12 +23,46 @@ CORE_TOOLS = (
     "shell",
     "shell_command",
     "view_image",
-    "request_user_input",
-    "request_user_input_async",
     "tool_search",
 )
+
+
+@dataclass
+class Profile(BaseProfile):
+    trim_tool_schemas: bool = False
+    drop_builtin_skills: bool = False
+    keep_builtin_apps: bool = True
+
+
+PROFILE_FLAGS = {
+    "--no-builtin-skills": ("drop_builtin_skills", True),
+}
+
+BUILTIN_PROFILES = coding_presets(Profile, "codex", CORE_TOOLS)
+BUILTIN_PROFILES["code"] = replace(
+    BUILTIN_PROFILES["code"],
+    system_prompt=None,
+    system_file=str(PACKAGE_DIR / "prompts" / "codex.md"),
+    trim_tool_schemas=True,
+    drop_builtin_skills=True,
+    keep_builtin_apps=False,
+)
+BUILTIN_PROFILES["bare"] = replace(
+    BUILTIN_PROFILES["bare"],
+    drop_builtin_skills=True,
+    keep_builtin_apps=False,
+)
+
 _META = "internal_chat_message_metadata_passthrough"
 _NESTED = re.compile(r"^### `(\w+)`\n(.*?^declare const tools:.*?^```)", re.M | re.S)
+_ROOT_LINE_RE = re.compile(r"^- `(r\d+)` = `(.+)`$")
+_SKILL_ROOT_REF_RE = re.compile(r"\(file:\s*(r\d+)/([^)]+)\)")
+_BUILTIN_SKILL_ROOT_MARKERS = ("/skills/.system", "/plugins/cache/openai-curated-remote")
+_BUILTIN_DEFERRED_PREFIXES = ("mcp__codex_apps__", "mcp__codex_tui")
+_COMMENT_LINE_RE = re.compile(r"^[ \t]*//[^\n]*\n", re.M)
+# `wait` bullets that repeat its parameter descriptions.
+_WAIT_PARAM_BULLETS_RE = re.compile(r"\n- `(?:cell_id|yield_time_ms|max_tokens|terminate)\b[^\n]*")
+_ENV_STRIP_TAGS_RE = re.compile(r"\n?\s*<(?:filesystem|shell|timezone)>[\s\S]*?</(?:filesystem|shell|timezone)>")
 
 
 def matches(path: str) -> bool:
@@ -76,9 +111,15 @@ def snapshot(body: dict) -> bool:
     )
 
 
+def _strip_return_comments(section: str) -> str:
+    """Drop field comments from a signature's return type; the argument comments stay."""
+    args, sep, returns = section.partition("): Promise<{")
+    return args + sep + _COMMENT_LINE_RE.sub("", returns) if sep else section
+
+
 def _compact_exec(description: str, include_discovery: bool) -> str:
     # Keep the actual signatures supplied by this build. Discovery still exposes MCP tools.
-    sections = {match[1]: match[0] for match in _NESTED.finditer(description)}
+    sections = {match[1]: _strip_return_comments(match[0]) for match in _NESTED.finditer(description)}
     if not {"exec_command", "apply_patch", "write_stdin"} <= sections.keys():
         return description
     intro = (
@@ -97,6 +138,80 @@ def _compact_exec(description: str, include_discovery: bool) -> str:
             ),
         ]
     )
+
+
+def _filter_host_skills(text: str) -> str | None:
+    """Drop built-in .system and openai-curated-remote plugin skills while keeping user skills."""
+    if "### Skill roots\n" not in text or "### Available skills\n" not in text:
+        return text
+    header, _, rest = text.partition("### Skill roots\n")
+    roots_section, _, skills_tail = rest.partition("### Available skills\n")
+
+    root_lines: list[tuple[str, str, str]] = []
+    builtin_aliases: set[str] = set()
+    for line in roots_section.splitlines():
+        m = _ROOT_LINE_RE.match(line.strip())
+        if not m:
+            continue
+        alias, path = m.group(1), m.group(2)
+        normalized = path.replace("\\", "/")
+        if any(marker in normalized for marker in _BUILTIN_SKILL_ROOT_MARKERS):
+            builtin_aliases.add(alias)
+        root_lines.append((alias, path, line))
+
+    if not builtin_aliases and "synced/" not in skills_tail:
+        return text
+
+    skills_body, sep, closing = skills_tail.partition("</skills_instructions>")
+    kept_skills: list[str] = []
+    used_aliases: set[str] = set()
+    for line in skills_body.splitlines():
+        if not line.startswith("- "):
+            continue
+        m = _SKILL_ROOT_REF_RE.search(line)
+        if m and (m.group(1) in builtin_aliases or m.group(2).startswith("synced/")):
+            continue
+        if m:
+            used_aliases.add(m.group(1))
+        kept_skills.append(line)
+
+    if not kept_skills:
+        return None
+
+    kept_roots = [line for alias, _, line in root_lines if alias not in builtin_aliases and alias in used_aliases]
+    parts = [header.rstrip("\n")]
+    if kept_roots:
+        parts.append("### Skill roots\n" + "\n".join(kept_roots))
+    parts.append("### Available skills\n" + "\n".join(kept_skills))
+    out = "\n".join(parts)
+    if sep:
+        out += "\n</skills_instructions>" + closing
+    return out
+
+
+def _filter_deferred_namespaces(text: str) -> str | None:
+    """Drop built-in ChatGPT Work / TUI deferred namespaces while keeping user MCP namespaces."""
+    lines = text.splitlines()
+    kept_entries: list[str] = []
+    prefix_lines: list[str] = []
+    suffix_lines: list[str] = []
+    seen_entry = False
+    for line in lines:
+        if line.startswith("- "):
+            seen_entry = True
+            name = line[2:].partition(":")[0].strip()
+            if name.startswith(_BUILTIN_DEFERRED_PREFIXES):
+                continue
+            kept_entries.append(line)
+        elif not seen_entry:
+            prefix_lines.append(line)
+        else:
+            suffix_lines.append(line)
+    if not seen_entry:
+        return text
+    if not kept_entries:
+        return None
+    return "\n".join([*prefix_lines, *kept_entries, *suffix_lines])
 
 
 def flatten(tools: list, prefix: str = ""):
@@ -128,11 +243,13 @@ def _tools(tools: list, profile: Profile, prefix: str = "") -> list:
             continue
         if profile.trim_tool_schemas and qualified in ("exec", "functions.exec"):
             tool = {**tool, "description": _compact_exec(tool.get("description", ""), profile.keep_mcp_tools)}
+        elif profile.trim_tool_schemas and qualified in ("wait", "functions.wait"):
+            tool = {**tool, "description": _WAIT_PARAM_BULLETS_RE.sub("", tool.get("description", ""))}
         kept.append(tool)
     return kept
 
 
-def _message(item: dict, profile: Profile, cwd: str) -> bool:
+def _message(item: dict, profile: Profile, cwd: str, *, has_collaboration: bool) -> bool:
     """Edit only labeled harness blocks and keep the parallel provenance arrays aligned."""
     meta = item.get(_META, {})
     kinds = meta.get("content_item_kinds", [])
@@ -148,12 +265,46 @@ def _message(item: dict, profile: Profile, cwd: str) -> bool:
             block["text"] = prompt
         elif kind == "agents_md.instructions" and not profile.include_rules:
             continue
-        elif kind == "host_skills.instructions" and not profile.include_skills:
+        elif kind == "host_skills.instructions":
+            if not profile.include_skills:
+                continue
+            if profile.drop_builtin_skills and isinstance(block.get("text"), str):
+                filtered = _filter_host_skills(block["text"])
+                if not filtered:
+                    continue
+                block["text"] = filtered
+        elif profile.system_mode != "passthrough" and kind in (
+            "plugins.recommendations",
+            "permissions.instructions",
+        ):
             continue
-        elif profile.system_mode != "passthrough" and kind == "plugins.recommendations":
+        elif (
+            profile.system_mode != "passthrough"
+            and kind == "environments.environment_context"
+            and isinstance(block.get("text"), str)
+        ):
+            block["text"] = _ENV_STRIP_TAGS_RE.sub("", block["text"])
+        elif (
+            profile.system_mode != "passthrough"
+            and not has_collaboration
+            and kind in ("multi_agent.role_instructions", "multi_agent.mode_instructions")
+        ):
             continue
-        elif kind == "tools.deferred_namespaces" and not profile.keep_mcp_tools:
+        elif (
+            profile.system_mode != "passthrough"
+            and kind == "collaboration_mode.instructions"
+            and isinstance(block.get("text"), str)
+            and "# Collaboration Mode: Default" in block["text"]
+        ):
             continue
+        elif kind == "tools.deferred_namespaces":
+            if not profile.keep_mcp_tools:
+                continue
+            if not profile.keep_builtin_apps and isinstance(block.get("text"), str):
+                filtered = _filter_deferred_namespaces(block["text"])
+                if not filtered:
+                    continue
+                block["text"] = filtered
         keep.append(i)
     if len(keep) != len(blocks):
         item["content"] = [blocks[i] for i in keep]
@@ -176,20 +327,32 @@ def rewrite_request_with_warnings(body: dict, profile: Profile, *, cwd: str) -> 
         and profile.include_rules
         and profile.include_skills
         and not profile.trim_tool_schemas
+        and not profile.drop_builtin_skills
+        and profile.keep_builtin_apps
     ):
         return body, []
     result = copy.deepcopy(body)
-    if "instructions" in result:
+    if isinstance(result.get("instructions"), str):
         result["instructions"] = profile.render(result["instructions"], cwd)
+    kept_tool_names: set[str] = set()
     if "tools" in result:
         result["tools"] = _tools(result["tools"], profile)
-    items = []
+        kept_tool_names.update(name for name, _ in flatten(result["tools"]))
+
+    # Filter tool declarations first so message filtering knows whether collaboration tools remain.
     for item in result["input"]:
         if item.get("type") == "additional_tools" and item.get("role", "developer") == "developer":
             item["tools"] = _tools(item["tools"], profile)
+            kept_tool_names.update(name for name, _ in flatten(item["tools"]))
+
+    has_collaboration = any(name.startswith("collaboration.") for name in kept_tool_names)
+
+    items = []
+    for item in result["input"]:
+        if item.get("type") == "additional_tools" and item.get("role", "developer") == "developer":
             if not item["tools"]:
                 continue
-        elif item.get("type") == "message" and not _message(item, profile, cwd):
+        elif item.get("type") == "message" and not _message(item, profile, cwd, has_collaboration=has_collaboration):
             continue
         items.append(item)
     result["input"] = items
@@ -221,7 +384,7 @@ def rewrite_request_with_warnings(body: dict, profile: Profile, *, cwd: str) -> 
             Alert(
                 "empty_tool_selection",
                 "No matching Codex tools",
-                "Check the available tool names with mitmagy stats --harness codex.",
+                "Check the available tool names with mitmagent stats codex.",
             )
         )
     return result, warnings
@@ -230,13 +393,13 @@ def rewrite_request_with_warnings(body: dict, profile: Profile, *, cwd: str) -> 
 def usage(events: Iterable[dict]) -> tuple[dict | None, bool]:
     for event in events:
         if event.get("type") == "response.completed":
-            u = event["response"].get("usage")
+            u = event.get("response", {}).get("usage")
             if not u:
                 return None, True
-            reasoning = u.get("output_tokens_details", {}).get("reasoning_tokens", 0)
+            reasoning = (u.get("output_tokens_details") or {}).get("reasoning_tokens", 0)
             return dict(
                 promptTokenCount=u["input_tokens"],
-                cachedContentTokenCount=u.get("input_tokens_details", {}).get("cached_tokens", 0),
+                cachedContentTokenCount=(u.get("input_tokens_details") or {}).get("cached_tokens", 0),
                 candidatesTokenCount=u["output_tokens"] - reasoning,
                 thoughtsTokenCount=reasoning,
                 totalTokenCount=u["total_tokens"],

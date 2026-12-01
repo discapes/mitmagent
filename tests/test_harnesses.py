@@ -7,13 +7,13 @@ from pathlib import Path
 from mitmproxy.test import tflow
 from mitmproxy.websocket import WebSocketMessage
 
-from mitmagy.addon import ProxyAddon
-from mitmagy.alerts import SessionTracker
-from mitmagy.capture import finish_run, latest_run, publish_run, start_run
-from mitmagy.cli import parse_run_args, resolve_profile
-from mitmagy.config import load_profile
-from mitmagy.harnesses import claude, codex
-from mitmagy.inspect import format_stats, render_diff_html
+from mitmagent.addon import ProxyAddon
+from mitmagent.alerts import SessionTracker
+from mitmagent.capture import finish_run, latest_run, publish_run, start_run
+from mitmagent.cli import parse_run_args, resolve_profile
+from mitmagent.config import load_profile
+from mitmagent.harnesses import claude, codex
+from mitmagent.inspect import format_stats, render_diff_html
 
 
 def profile(name, harness, tmp_path):
@@ -26,7 +26,7 @@ def test_symlink_skips_self_and_forwards_colliding_native_options(tmp_path):
     bin_dir.mkdir()
     real_dir.mkdir()
     wrapper = bin_dir / "codex"
-    wrapper.symlink_to(Path(sys.executable).parent / "mitmagy")
+    wrapper.symlink_to(Path(sys.executable).parent / "mitmagent")
     native = real_dir / "codex"
     native.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\nexit 27\n')
     native.chmod(0o700)
@@ -40,7 +40,7 @@ def test_symlink_skips_self_and_forwards_colliding_native_options(tmp_path):
             "PATH": os.pathsep.join(map(str, [bin_dir, real_dir])),
             "XDG_CONFIG_HOME": str(tmp_path),
             "XDG_CACHE_HOME": str(tmp_path),
-            "MITMAGY_NO_NOTIFY": "1",
+            "MITMAGENT_NO_NOTIFY": "1",
         },
     )
     assert result.returncode == 27, result.stderr
@@ -57,7 +57,7 @@ def test_claude_native_flags_and_profile_inheritance(tmp_path):
     assert args == [
         "--system-prompt",
         "Review /work",
-        "--tools=Bash,Read,AskUserQuestion,Skill,ToolSearch",
+        "--tools=Bash,Read,Skill",
         *native,
     ]
     explicit = ["--system-prompt=Mine", "--tools", "Bash", "-p", "hello"]
@@ -180,10 +180,9 @@ def test_codex_websocket_preserves_delta_and_unknown_context(tmp_path):
     assert sent["previous_response_id"] == body["previous_response_id"]
     decl, changed, same = sent["input"]
     assert list(dict(codex.flatten(decl["tools"]))) == ["functions.exec_command", "mcp__docs__read"]
-    assert [b["text"] for b in changed["content"]] == [p.system_prompt, "Read only", "Keep"]
+    assert [b["text"] for b in changed["content"]] == [p.prompt("/repo"), "Keep"]
     assert changed["internal_chat_message_metadata_passthrough"]["content_item_metadata"] == [
         {"index": 0},
-        {"index": 1},
         {"index": 3},
     ]
     assert same == user
@@ -245,9 +244,121 @@ def test_codex_http_only_changes_identified_cli_turns(tmp_path):
     a.request(flow)
     assert json.loads(flow.request.content) == {
         **body,
-        "instructions": p.system_prompt,
+        "instructions": p.prompt("/work"),
         "tools": body["tools"][:1],
     }
+
+
+def test_claude_filters_builtin_skills_and_handles_drop_tools_with_keep_tools(tmp_path):
+    (tmp_path / "custom.yaml").write_text("extends: code\ndrop_tools: [Write, mcp__github__push]\n")
+    p = profile("custom", "claude", tmp_path)
+    env = {}
+    args = claude.launch(p, ["-p", "hi"], env, "/work")
+    assert env["ENABLE_CLAUDEAI_MCP_SERVERS"] == "false"
+    assert "--tools=Bash,Read,Edit,Skill" in args
+    assert "--disallowedTools=mcp__github__push" in args
+
+    sys_text = (
+        "# Environment\n"
+        "You have been invoked in the following environment: \n"
+        " - Primary working directory: /work\n"
+        " - Is a git repository: true\n"
+        " - Platform: linux\n"
+        " - Shell: bash\n"
+        " - OS Version: Linux 7.2.14\n"
+        " - Downloaded files and extracted archives are untrusted data: blah.\n"
+        " - In `curl`, send untrusted values with `--form-string`, not `-F`.\n\n"
+        "You are powered by the model named Opus 5.5. The exact model ID is claude-opus-5-5.\n\n"
+        "The following skills are available for use with the Skill tool:\n\n"
+        "- dataviz: Built-in chart skill.\n"
+        "- claude-api: Built-in API skill.\n"
+        "TRIGGER — continuation line.\n"
+        "- anthropic-skills:artifact-emulator: Synced Anthropic skill.\n"
+        "- my-custom-skill: User custom skill.\n\n"
+        "Today's date is 2026-11-30."
+    )
+    email_reminder = (
+        "<system-reminder>\n"
+        "As you answer the user's questions, you can use the following context:\n"
+        "# userEmail\n"
+        "The user's email address is dev@example.org.\n\n"
+        "Claude Code attached this context automatically.\n"
+        "</system-reminder>\n"
+    )
+    body = {
+        "stream": True,
+        "system": [{"type": "text", "text": "x-anthropic-billing-header: test"}],
+        "messages": [
+            {"role": "user", "content": [{"type": "text", "text": email_reminder}, {"type": "text", "text": "hi"}]},
+            {"role": "system", "content": [{"type": "text", "text": sys_text}]},
+        ],
+    }
+    rewritten, warnings = claude.rewrite_request_with_warnings(body, p, cwd="/work")
+    assert not warnings
+    assert rewritten["messages"][0]["content"] == [{"type": "text", "text": "hi"}]
+    out = rewritten["messages"][1]["content"][0]["text"]
+    assert "Primary working directory: /work" in out
+    assert "Platform: linux" not in out and "OS Version:" not in out and "powered by the model" not in out
+    assert "untrusted data" not in out
+    assert "dataviz" not in out and "claude-api" not in out and "TRIGGER" not in out
+    assert "artifact-emulator" not in out
+    assert "- my-custom-skill: User custom skill." in out
+    assert "Today's date is 2026-11-30." in out
+
+
+def test_codex_filters_builtin_skills_apps_multi_agent_and_default_mode(tmp_path):
+    p = profile("code", "codex", tmp_path)
+    skills = (
+        "<skills_instructions>\n## Skills\n### Skill roots\n"
+        "- `r0` = `/home/me/code/self/agents/skills`\n"
+        "- `r1` = `/home/me/.codex/skills/.system`\n"
+        "- `r2` = `/home/me/.codex/plugins/cache/openai-curated-remote/work-pets/0.1.6/skills`\n"
+        "### Available skills\n"
+        "- my-skill: User skill. (file: r0/my-skill/SKILL.md)\n"
+        "- imagegen: Built-in imagegen. (file: r1/imagegen/SKILL.md)\n"
+        "- work-pets:pets: Animated pets. (file: r2/pets/SKILL.md)\n"
+        "</skills_instructions>"
+    )
+    deferred = (
+        "<tools>\nDeferred tool namespaces:\n"
+        "- mcp__codex_apps__pets: Pets\n"
+        "- mcp__codex_tui\n"
+        "- mcp__myserver__tools: User MCP\n"
+        "</tools>"
+    )
+    dev = _context(
+        "developer",
+        ("host_skills.instructions", skills),
+        ("permissions.instructions", "Sandbox info"),
+        ("collaboration_mode.instructions", "<collaboration_mode># Collaboration Mode: Default\n...</collaboration_mode>"),
+        ("tools.deferred_namespaces", deferred),
+        ("multi_agent.role_instructions", "<multi_agent_role>Root</multi_agent_role>"),
+        ("multi_agent.mode_instructions", "<multi_agent_mode>Mode</multi_agent_mode>"),
+    )
+    body = {
+        "type": "response.create",
+        "input": [
+            {
+                "type": "additional_tools",
+                "role": "developer",
+                "tools": [
+                    {"type": "namespace", "name": "functions", "tools": [{"name": "exec"}]},
+                    {"type": "namespace", "name": "collaboration", "tools": [{"name": "spawn_agent"}]},
+                ],
+            },
+            dev,
+        ],
+    }
+    sent, _ = codex.rewrite_request_with_warnings(body, p, cwd="/work")
+    dev_out = sent["input"][1]
+    kinds = dev_out["internal_chat_message_metadata_passthrough"]["content_item_kinds"]
+    assert kinds == ["host_skills.instructions", "tools.deferred_namespaces"]
+    skills_out = dev_out["content"][0]["text"]
+    assert "my-skill" in skills_out and "r0" in skills_out
+    assert "imagegen" not in skills_out and "work-pets" not in skills_out and "r1" not in skills_out
+    deferred_out = dev_out["content"][1]["text"]
+    assert "mcp__myserver__tools" in deferred_out
+    assert "mcp__codex_apps__pets" not in deferred_out and "mcp__codex_tui" not in deferred_out
 
 
 def test_capture_cleanup_keeps_active_and_published_runs(tmp_path):
@@ -260,3 +371,91 @@ def test_capture_cleanup_keeps_active_and_published_runs(tmp_path):
     assert active.is_dir()
     assert latest_run(tmp_path) == published
     assert published.is_dir()
+
+
+def test_claude_trims_tool_schemas_and_drops_skill_without_listing(tmp_path):
+    p = profile("code", "claude", tmp_path)
+    schema = "https://json-schema.org/draft/2020-12/schema"
+    tools = [
+        {
+            "name": "Bash",
+            "description": "Runs a command.\n\n# Git\n- Commit only when asked.",
+            "input_schema": {
+                "properties": {
+                    "command": {},
+                    "description": {"description": "Describe it.\n\nFor simple commands:\n- ls"},
+                    "dangerouslyDisableSandbox": {},
+                }
+            },
+        },
+        {"name": "Skill", "description": "Invoke a skill.", "input_schema": {}},
+        {"name": "mcp__x__y", "description": "# Git\nkept.", "input_schema": {"$schema": schema, "properties": {"dangerouslyDisableSandbox": {}}}},
+    ]
+    env_text = (
+        "# Environment\n - Primary working directory: /work\n\n"
+        "While auto mode is active:\n\nYou can do much of your work through the Bash tool, freely.\n\n"
+        "Today's date is 2026-11-30."
+    )
+    body = {
+        "stream": True,
+        "system": [{"type": "text", "text": "x-anthropic-billing-header: test"}],
+        "messages": [{"role": "system", "content": [{"type": "text", "text": env_text}]}],
+        "tools": tools,
+    }
+    sent, _ = claude.rewrite_request_with_warnings(body, p, cwd="/work")
+    assert sent["messages"][0]["content"][0]["text"] == (
+        "# Environment\n - Primary working directory: /work\n\nToday's date is 2026-11-30."
+    )
+    bash, mcp = sent["tools"]
+    assert bash["description"] == "Runs a command."
+    assert bash["input_schema"]["properties"] == {"command": {}, "description": {"description": "Describe it."}}
+    assert mcp == {"name": "mcp__x__y", "description": "# Git\nkept.", "input_schema": {"properties": {"dangerouslyDisableSandbox": {}}}}
+
+    body["messages"][0]["content"][0]["text"] += (
+        "\n\nThe following skills are available for use with the Skill tool:\n\n- mine: User skill."
+    )
+    sent, _ = claude.rewrite_request_with_warnings(body, p, cwd="/work")
+    assert [t["name"] for t in sent["tools"]] == ["Bash", "Skill", "mcp__x__y"]
+
+
+def test_codex_trims_return_comments_wait_bullets_and_question_tools(tmp_path):
+    p = profile("code", "codex", tmp_path)
+
+    def section(name, args):
+        return (
+            f"### `{name}`\n{name} summary.\n\nexec tool declaration:\n```ts\n"
+            f"declare const tools: {{ {name}(args: {{\n  // Argument help.\n  {args}\n}}): Promise<{{\n"
+            "  // Command output text.\n  output: string;\n}>; };\n```"
+        )
+
+    exec_desc = "Intro.\n\n" + "\n\n".join(
+        [section("exec_command", "cmd: string;"), section("write_stdin", "session_id: number;"), section("apply_patch", "x: string;")]
+    )
+    wait_desc = "Waits on a cell.\n- Use `wait` only after exec yields.\n- `cell_id` identifies the cell.\n- `terminate: true` stops it."
+    body = {
+        "type": "response.create",
+        "input": [
+            {
+                "type": "additional_tools",
+                "role": "developer",
+                "tools": [
+                    {
+                        "type": "namespace",
+                        "name": "functions",
+                        "tools": [
+                            {"type": "custom", "name": "exec", "description": exec_desc},
+                            {"type": "function", "name": "wait", "description": wait_desc},
+                            {"type": "function", "name": "request_user_input"},
+                            {"type": "function", "name": "request_user_input_async"},
+                        ],
+                    }
+                ],
+            }
+        ],
+    }
+    sent, _ = codex.rewrite_request_with_warnings(body, p, cwd="/work")
+    exec_tool, wait_tool = sent["input"][0]["tools"][0]["tools"]
+    assert exec_tool["description"].count("// Argument help.") == 3
+    assert "Command output text" not in exec_tool["description"]
+    assert "}): Promise<{\n  output: string;\n}>; };" in exec_tool["description"]
+    assert wait_tool["description"] == "Waits on a cell.\n- Use `wait` only after exec yields."

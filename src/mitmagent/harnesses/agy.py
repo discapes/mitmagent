@@ -7,20 +7,81 @@ import json
 import re
 from collections.abc import Iterable
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
+from dataclasses import dataclass, field
 
 from mitmproxy import http
 
-from mitmagy.alerts import Alert, SessionTracker
-from mitmagy.config import Profile
-from mitmagy.harnesses import RequestView
+from mitmagent.alerts import Alert, SessionTracker
+from mitmagent.config import PACKAGE_DIR, Profile as BaseProfile
+from mitmagent.harnesses import RequestView
 
 CA_ENV = None
 HOSTS = r"^(?:[a-z0-9-]+[.-])?cloudcode-pa\.googleapis\.com(?::443)?$"
 
+@dataclass
+class Profile(BaseProfile):
+    drop_skills: list[str] = field(default_factory=list)
+    drop_builtin_skills: bool = False
+    trim_tool_schemas: bool = False
+    unwrap_user_messages: bool = True
+    strip_system_messages: Literal["none", "nudges", "all"] = "none"
+    skip_monitors: bool = False
+
+
+PROFILE_FLAGS = {
+    "--no-builtin-skills": ("drop_builtin_skills", True),
+    "--monitors": ("skip_monitors", False),
+    "--no-monitors": ("skip_monitors", True),
+}
+
+CORE_TOOLS = ("read_file", "edit_file", "write_file", "run_command", "manage_task", "search_web")
+
+BUILTIN_PROFILES: dict[str, Profile] = {
+    "code": Profile(
+        name="code",
+        description="Default lean coding agent: minimal prompt, 6 core tools + MCP, trimmed schemas, user rules and skills",
+        system_mode="replace",
+        system_file=str(PACKAGE_DIR / "prompts" / "code.md"),
+        keep_tools=list(CORE_TOOLS),
+        trim_tool_schemas=True,
+        drop_builtin_skills=True,
+        strip_system_messages="nudges",
+        skip_monitors=True,
+    ),
+    "bare": Profile(
+        name="bare",
+        description="Bare model chat: zero system prompt, zero tools, zero injected context, isolated session",
+        system_mode="strip",
+        include_rules=False,
+        include_skills=False,
+        strip_tools=True,
+        strip_system_messages="all",
+        skip_monitors=True,
+        isolated=True,
+    ),
+    "web": Profile(
+        name="web",
+        description="Bare model chat with web search: zero system prompt, search_web tool only, isolated session",
+        system_mode="strip",
+        include_rules=False,
+        include_skills=False,
+        keep_tools=["search_web"],
+        keep_mcp_tools=False,
+        strip_system_messages="all",
+        skip_monitors=True,
+        isolated=True,
+    ),
+    "passthrough": Profile(
+        name="passthrough",
+        description="Unmodified agy requests recorded for inspection and diffing",
+        unwrap_user_messages=False,
+    ),
+}
+
 CHAT_TYPES = {"agent", "custom_agent"}
 
-# Known built-in agy tools (CLI and Desktop). Tools outside this set are treated as MCP/external.
+# Known built-in agy tools (CLI and Desktop).
 BUILTIN_TOOLS = {
     "read_file",
     "run_command",
@@ -136,8 +197,6 @@ def extract_session_context(agy_prompt: str, *, fallback_cwd: str, conversation_
         session_lines.extend(f"- {ws}" for ws in workspaces)
     if os_name:
         session_lines.append(f"OS: {os_name}")
-    if conversation_id:
-        session_lines.append(f"Conversation ID: {conversation_id}")
 
     return {
         "cwd": cwd,
@@ -188,7 +247,7 @@ def filter_tools(
         kept_decls = []
         for decl in group["functionDeclarations"]:
             name = decl.get("name", "")
-            if not profile.allows_tool(name, external=name not in BUILTIN_TOOLS):
+            if not profile.allows_tool(name, external=name.startswith("mcp_")):
                 dropped.add(name)
                 continue
             kept_decls.append(trim_tool_schema(decl) if profile.trim_tool_schemas else decl)
@@ -229,7 +288,7 @@ def _render_system_prompt(
     dropped_tools: set[str],
 ) -> str | None:
     if profile.system_mode == "strip":
-        text = _load_template(profile)
+        text = profile.prompt(cwd)
         if profile.system_append:
             text = f"{text}\n\n{profile.system_append}" if text else profile.system_append
         return text or None
@@ -613,7 +672,7 @@ def _monitor_bypass_response(model: str) -> http.Response:
                 "totalTokenCount": 0,
             },
             "modelVersion": model,
-            "responseId": "mitmagy-monitor-bypass",
+            "responseId": "mitmagent-monitor-bypass",
         }
     }
     payload = f"data: {json.dumps(event)}\n\n".encode("utf-8")

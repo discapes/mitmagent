@@ -1,4 +1,4 @@
-"""Single mitmproxy addon driven by a serialized mitmagy Profile."""
+"""Single mitmproxy addon driven by a serialized mitmagent Profile."""
 
 from __future__ import annotations
 
@@ -13,10 +13,10 @@ from typing import Any
 from mitmproxy import ctx, http, tls
 from mitmproxy.net import encoding as mitm_encoding
 
-from mitmagy.alerts import Alert, SessionTracker, atomic_write_json
-from mitmagy.capture import publish_run
-from mitmagy.config import Profile
-from mitmagy.harnesses import agy, codex, protocol
+from mitmagent.alerts import Alert, SessionTracker, atomic_write_json
+from mitmagent.capture import publish_run
+from mitmagent.config import Profile
+from mitmagent.harnesses import agy, codex, protocol
 
 
 def _decompress(raw: bytes, encoding: str) -> bytes:
@@ -27,7 +27,7 @@ def _decompress(raw: bytes, encoding: str) -> bytes:
     return decoded if isinstance(decoded, bytes) else raw
 
 
-def _extract_usage_and_completion(raw: bytes, encoding: str, adapter=agy) -> tuple[dict | None, bool]:
+def _extract_usage_and_completion(raw: bytes, encoding: str, adapter) -> tuple[dict | None, bool]:
     text = _decompress(raw, encoding).decode("utf-8", errors="replace")
     done = False
 
@@ -55,8 +55,9 @@ class ProxyAddon:
         dump: Path,
         cwd: str,
         tracker: SessionTracker,
-        harness: str = "agy",
+        harness: str,
     ) -> None:
+        self.harness = harness
         self.adapter = protocol(harness)
         self.publish = False
         self.profile = profile
@@ -74,10 +75,11 @@ class ProxyAddon:
 
     @classmethod
     def from_env(cls) -> ProxyAddon:
-        dump = Path(os.environ["MITMAGY_DUMP"])
-        cwd = os.environ.get("MITMAGY_CWD", str(Path.cwd()))
-        profile = Profile.from_dict(json.loads(os.environ["MITMAGY_CONFIG"]))
-        status_env = os.environ.get("MITMAGY_STATUS")
+        dump = Path(os.environ["MITMAGENT_DUMP"])
+        cwd = os.environ.get("MITMAGENT_CWD", str(Path.cwd()))
+        harness = os.environ["MITMAGENT_HARNESS"]
+        profile = protocol(harness).Profile.from_dict(json.loads(os.environ["MITMAGENT_CONFIG"]))
+        status_env = os.environ.get("MITMAGENT_STATUS")
         status_path = Path(status_env) if status_env else None
         tracker = SessionTracker(
             profile=profile.name,
@@ -90,9 +92,9 @@ class ProxyAddon:
             dump=dump,
             cwd=cwd,
             tracker=tracker,
-            harness=os.environ.get("MITMAGY_HARNESS", "agy"),
+            harness=harness,
         )
-        addon.publish = os.environ.get("MITMAGY_PUBLISH_RUN") == "1"
+        addon.publish = os.environ.get("MITMAGENT_PUBLISH_RUN") == "1"
         return addon
 
     def running(self) -> None:
@@ -110,7 +112,7 @@ class ProxyAddon:
                 Alert(
                     code="unmatched_model_host",
                     title="Bypassed Google AI host",
-                    detail=f"Traffic to {host} bypassed mitmagy's host filter ({agy.HOSTS}).",
+                    detail=f"Traffic to {host} bypassed mitmagent's host filter ({agy.HOSTS}).",
                     severity="error",
                 ),
                 dedup_key=host,
@@ -195,20 +197,20 @@ class ProxyAddon:
         if not self.adapter.select(flow, body, self.profile, self.tracker):
             return
 
-        flow.metadata["mitmagy"] = True
+        flow.metadata["mitmagent"] = True
         try:
             rewritten = self.rewrite(body)
         except Exception as exc:
             self.rewrite_error(exc)
             flow.response = http.Response.make(
                 400,
-                json.dumps({"error": {"message": f"[mitmagy] {exc}"}}),
+                json.dumps({"error": {"message": f"[mitmagent] {exc}"}}),
                 {"Content-Type": "application/json"},
             )
             return
         if rewritten != body:
             flow.request.content = json.dumps(rewritten).encode()
-            flow.metadata["mitmagy_rewritten"] = True
+            flow.metadata["mitmagent_rewritten"] = True
 
     def rewrite_error(self, exc: Exception) -> None:
         traceback.print_exc(file=sys.stderr)
@@ -246,24 +248,26 @@ class ProxyAddon:
             return
         try:
             event = json.loads(message.content)
+            if not isinstance(event, dict):
+                return
             if message.from_client:
                 if not codex.select(flow, event, self.profile, self.tracker):
-                    flow.metadata["mitmagy_generating"] = False
+                    flow.metadata["mitmagent_generating"] = False
                     return
-                flow.metadata["mitmagy_generating"] = event.get("generate") is not False
-                flow.metadata["mitmagy_rewritten"] = False
+                flow.metadata["mitmagent_generating"] = event.get("generate") is not False
+                flow.metadata["mitmagent_rewritten"] = False
                 self.tracker.record_model_request()
                 result = self.rewrite(event)
                 if result != event:
                     message.text = json.dumps(result)
-                    flow.metadata["mitmagy_rewritten"] = True
-            elif not message.from_client and flow.metadata.get("mitmagy_generating"):
-                if event.get("type") in ("error", "response.failed") and flow.metadata.get("mitmagy_rewritten"):
+                    flow.metadata["mitmagent_rewritten"] = True
+            elif not message.from_client and flow.metadata.get("mitmagent_generating"):
+                if event.get("type") in ("error", "response.failed") and flow.metadata.get("mitmagent_rewritten"):
                     self.tracker.emit(
                         Alert(
                             "upstream_rejected_rewritten",
                             "Codex response failed",
-                            "Inspect the CLI error and the capture with mitmagy diff --harness codex.",
+                            "Inspect the CLI error and the capture with mitmagent diff codex.",
                         )
                     )
                 usage, completed = codex.usage([event])
@@ -292,17 +296,17 @@ class ProxyAddon:
 
     def responseheaders(self, flow: http.HTTPFlow) -> None:
         # Forward chunks immediately and tap the response for token accounting.
-        if not flow.metadata.get("mitmagy") or flow.response is None:
+        if not flow.metadata.get("mitmagent") or flow.response is None:
             return
         status_code = flow.response.status_code
-        if flow.metadata.get("mitmagy_rewritten") and status_code == 400:
+        if flow.metadata.get("mitmagent_rewritten") and status_code == 400:
             self.tracker.emit(
                 Alert(
                     code="upstream_rejected_rewritten",
                     title="Upstream rejected rewritten request",
                     detail=(
                         f"The provider returned HTTP 400 for a rewritten {self.profile.name} request; "
-                        f"inspect with `mitmagy diff {self.profile.name}`."
+                        f"inspect with `mitmagent diff {self.harness} {self.profile.name}`."
                     ),
                     severity="error",
                 )
@@ -333,7 +337,7 @@ class ProxyAddon:
 
 
 addons: list[Any] = []
-if "MITMAGY_CONFIG" in os.environ:
+if "MITMAGENT_CONFIG" in os.environ:
     try:
         addons = [ProxyAddon.from_env()]
     except Exception:

@@ -33,7 +33,7 @@ def atomic_write_json(path: Path, data: Any) -> None:
 
 
 def _desktop_command(alert: Alert, *, profile: str) -> list[str] | None:
-    title = f"mitmagy ({profile}): {alert.title}"
+    title = f"mitmagent ({profile}): {alert.title}"
     body = alert.detail
 
     if sys.platform.startswith("linux"):
@@ -43,7 +43,7 @@ def _desktop_command(alert: Alert, *, profile: str) -> list[str] | None:
         if not notify_send:
             return None
         urgency = "critical" if alert.severity == "error" else "normal"
-        return [notify_send, "--app-name=mitmagy", f"--urgency={urgency}", title, body]
+        return [notify_send, "--app-name=mitmagent", f"--urgency={urgency}", title, body]
 
     if sys.platform == "darwin":
         osascript = shutil.which("osascript")
@@ -63,7 +63,7 @@ def _desktop_command(alert: Alert, *, profile: str) -> list[str] | None:
 def notifications_enabled(profile_notify: bool = True) -> bool:
     if not profile_notify:
         return False
-    disable = os.environ.get("MITMAGY_NO_NOTIFY", "").strip().lower()
+    disable = os.environ.get("MITMAGENT_NO_NOTIFY", "").strip().lower()
     if disable in _TRUTHY_ENV:
         return False
     return True
@@ -158,13 +158,13 @@ class SessionTracker:
         try:
             atomic_write_json(self.status_path, self.snapshot())
         except OSError as exc:
-            print(f"[mitmagy] failed to write status file: {exc}", file=sys.stderr)
+            print(f"[mitmagent] failed to write status file: {exc}", file=sys.stderr)
 
     def _flush_warnings(self) -> None:
         try:
             atomic_write_json(self.dump / "warnings.json", self.warnings_list())
         except OSError as exc:
-            print(f"[mitmagy] failed to write warnings.json: {exc}", file=sys.stderr)
+            print(f"[mitmagent] failed to write warnings.json: {exc}", file=sys.stderr)
 
     def mark_ready(self) -> None:
         self.ready = True
@@ -211,7 +211,7 @@ class SessionTracker:
             entry["last_seen"] = now
 
         print(
-            f"[mitmagy] {alert.severity.upper()} {alert.code}: {alert.title} — {alert.detail}",
+            f"[mitmagent] {alert.severity.upper()} {alert.code}: {alert.title} — {alert.detail}",
             file=sys.stderr,
             flush=True,
         )
