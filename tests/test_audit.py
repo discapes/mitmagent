@@ -97,6 +97,8 @@ def test_audit_command_fails_on_a_capture_that_keeps_removed_content(tmp_path, m
     run.mkdir(parents=True)
     (run / "original_request.json").write_text(json.dumps(resumed_claude_body()))
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    # The command sets the launched tools for its one-shot process; restore them for later tests.
+    monkeypatch.setattr(claude, "_LAUNCHED_TOOLS", claude._LAUNCHED_TOOLS)
     monkeypatch.setattr(claude, "rewrite_request_with_warnings", lambda body, profile, cwd: (body, []))
     try:
         main(["audit", "claude"])
