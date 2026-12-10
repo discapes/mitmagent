@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from importlib import import_module
 
-HARNESSES = ("agy", "claude", "codex")
+HARNESSES = ("agy", "claude", "codex", "pi")
 
 
 @dataclass

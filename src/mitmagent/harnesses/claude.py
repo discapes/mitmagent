@@ -10,6 +10,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from mitmagent import t3
 from mitmagent.config import PACKAGE_DIR, Profile as BaseProfile, coding_presets
 from mitmagent.harnesses import RequestView
 
@@ -60,7 +61,7 @@ BUILTIN_PROFILES = coding_presets(Profile, "claude", CORE_TOOLS)
 BUILTIN_PROFILES["code"] = replace(
     BUILTIN_PROFILES["code"],
     system_prompt=None,
-    system_file=str(PACKAGE_DIR / "prompts" / "claude.md"),
+    system_file=str(PACKAGE_DIR / "prompts" / "agent.md"),
     drop_builtin_skills=True,
     keep_claudeai_mcp=False,
     trim_tool_schemas=True,
@@ -184,7 +185,7 @@ def _filter_skills_section(text: str, builtin_skills: set[str] | frozenset[str])
     return f"{before.rstrip()}\n\n{after.lstrip()}" if after.strip() else before.rstrip()
 
 
-def _filter_deferred_tools_section(text: str) -> tuple[str, bool]:
+def _filter_deferred_tools_section(text: str, strip_t3: bool) -> tuple[str, bool]:
     """Drop unwanted deferred tools (e.g. EndConversation); return (text, has_remaining_deferred)."""
     if _DEFERRED_HEADER not in text:
         return text, False
@@ -199,11 +200,11 @@ def _filter_deferred_tools_section(text: str) -> tuple[str, bool]:
         entries.append(lines[idx])
         idx += 1
     after = "".join(lines[idx:])
-    kept = [
-        line
-        for line in entries
-        if line.strip().partition(":")[0].strip() not in _DROPPED_DEFERRED_TOOLS
-    ]
+    kept = []
+    for line in entries:
+        name = line.strip().partition(":")[0].strip()
+        if name not in _DROPPED_DEFERRED_TOOLS and not (strip_t3 and t3.is_tool(name)):
+            kept.append(line)
     if kept:
         return f"{before}{_DEFERRED_HEADER}{header_line}\n{''.join(kept)}{after}", True
     cleaned = f"{before.rstrip()}\n\n{after.lstrip()}" if after.strip() else before.rstrip()
@@ -216,7 +217,7 @@ def _clean_system_message(text: str, profile: Profile, builtin_skills: set[str] 
         text = _ENV_BOILERPLATE_RE.sub("", text)
         text = _MODEL_LINE_RE.sub("\n\n", text)
         text = _PERMISSION_MODE_RE.sub("", text)
-        text, has_deferred = _filter_deferred_tools_section(text)
+        text, has_deferred = _filter_deferred_tools_section(text, profile.strip_t3)
         text = re.sub(r"\n{3,}", "\n\n", text).strip()
     if profile.drop_builtin_skills:
         text = _filter_skills_section(text, builtin_skills)
@@ -251,61 +252,93 @@ def _trim_tool(tool: dict) -> dict:
     return tool
 
 
+def _clean_user_blocks(content: list, profile: Profile) -> list:
+    blocks = []
+    for block in content:
+        if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
+            if profile.system_mode != "passthrough" and _is_auto_context_reminder(block["text"]):
+                continue
+            if profile.strip_t3:
+                text = t3.strip_text(block["text"])
+                if not text:
+                    continue
+                if text != block["text"]:
+                    block = {**block, "text": text}
+        blocks.append(block)
+    return blocks
+
+
 def rewrite_request_with_warnings(body: dict, profile: Profile, *, cwd: str):
-    if profile.system_mode == "passthrough" and not profile.drop_builtin_skills:
+    if profile.system_mode == "passthrough" and not profile.drop_builtin_skills and not profile.strip_t3:
         return body, []
     builtin_skills = _DROPPED_SKILLS if profile.drop_builtin_skills else BUILTIN_SKILLS
     result = copy.deepcopy(body)
-    changed = False
     has_deferred = False
     has_skills = False
+    if profile.strip_t3 and isinstance(result.get("system"), list):
+        for block in result["system"]:
+            if isinstance(block, dict) and isinstance(block.get("text"), str):
+                block["text"] = t3.strip_text(block["text"])
     for msg in result.get("messages", []):
         role = msg.get("role")
         content = msg.get("content")
-        if not isinstance(content, list):
-            continue
+        # The interactive CLI sends a list of blocks; SDK clients such as T3 Code send a string.
         if role == "system":
-            for block in content:
+            blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content
+            for block in blocks if isinstance(blocks, list) else ():
                 if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
-                    cleaned, block_has_deferred = _clean_system_message(block["text"], profile, builtin_skills)
+                    block["text"], block_has_deferred = _clean_system_message(block["text"], profile, builtin_skills)
                     has_deferred = has_deferred or block_has_deferred
-                    has_skills = has_skills or _SKILLS_HEADER in cleaned
-                    if cleaned != block["text"]:
-                        block["text"] = cleaned
-                        changed = True
-        elif role == "user" and profile.system_mode != "passthrough":
-            new_blocks = [
-                block
-                for block in content
-                if not (
-                    isinstance(block, dict)
-                    and block.get("type") == "text"
-                    and isinstance(block.get("text"), str)
-                    and _is_auto_context_reminder(block["text"])
-                )
-            ]
-            if len(new_blocks) != len(content):
-                msg["content"] = new_blocks
-                changed = True
-    if profile.system_mode != "passthrough" and isinstance(result.get("tools"), list):
+                    has_skills = has_skills or _SKILLS_HEADER in block["text"]
+            if isinstance(content, str):
+                msg["content"] = blocks[0]["text"]
+        elif role == "user":
+            if isinstance(content, list):
+                msg["content"] = _clean_user_blocks(content, profile)
+            elif isinstance(content, str) and profile.strip_t3:
+                msg["content"] = t3.strip_text(content) or content
+    if isinstance(result.get("tools"), list):
         explicit_keep = set(profile.keep_tools or ())
-        to_drop = set(_DROPPED_WIRE_TOOLS) - explicit_keep
-        if has_deferred:
-            to_drop.discard("DeferredToolPlaceholder")
-        if profile.trim_tool_schemas and not has_skills:
-            to_drop.add("Skill")
-        filtered_tools = [
+        to_drop: set[str] = set()
+        if profile.system_mode != "passthrough":
+            to_drop = set(_DROPPED_WIRE_TOOLS) - explicit_keep
+            if has_deferred:
+                to_drop.discard("DeferredToolPlaceholder")
+            if profile.trim_tool_schemas and not has_skills:
+                to_drop.add("Skill")
+
+        def dropped(tool: dict) -> bool:
+            name = str(tool.get("name", ""))
+            return name in to_drop or (profile.strip_t3 and t3.is_tool(name) and name not in explicit_keep)
+
+        result["tools"] = [
             _trim_tool(t) if profile.trim_tool_schemas and isinstance(t, dict) else t
             for t in result["tools"]
-            if not (isinstance(t, dict) and t.get("name") in to_drop)
+            if not (isinstance(t, dict) and dropped(t))
         ]
-        if filtered_tools != result["tools"]:
-            result["tools"] = filtered_tools
-            changed = True
-    return (result if changed else body), []
+    return (body if result == body else result), []
+
+
+def _without_default_tools(args: list[str]) -> list[str]:
+    """Drop `--tools default`, which SDK clients such as T3 Code pass to mean Claude's stock tool set."""
+    kept: list[str] = []
+    skip = False
+    for i, arg in enumerate(args):
+        if skip:
+            skip = False
+        elif arg == "--":
+            return kept + args[i:]
+        elif arg == "--tools=default":
+            pass
+        elif arg == "--tools" and args[i + 1 : i + 2] == ["default"]:
+            skip = True
+        else:
+            kept.append(arg)
+    return kept
 
 
 def launch(profile: Profile, args: list[str], env: dict, cwd: str) -> list[str]:
+    args = _without_default_tools(args)
     flags = {arg.partition("=")[0] for arg in args}
     native = []
     if not profile.include_rules:

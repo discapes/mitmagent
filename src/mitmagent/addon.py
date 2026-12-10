@@ -236,10 +236,11 @@ class ProxyAddon:
         return rewritten
 
     def websocket_message(self, flow: http.HTTPFlow) -> None:
+        # Codex and pi stream Responses requests over WebSocket.
         if (
-            self.adapter is not codex
-            or not re.fullmatch(codex.HOSTS, flow.request.host, re.I)
-            or not codex.matches(flow.request.path)
+            self.adapter.HOSTS != codex.HOSTS
+            or not re.fullmatch(self.adapter.HOSTS, flow.request.host, re.I)
+            or not self.adapter.matches(flow.request.path)
         ):
             return
         message = flow.websocket.messages[-1]
@@ -251,7 +252,7 @@ class ProxyAddon:
                 return
             if message.from_client:
                 self.tracker.record_model_request()
-                if not codex.select(flow, event, self.profile, self.tracker):
+                if not self.adapter.select(flow, event, self.profile, self.tracker):
                     flow.metadata["mitmagent_generating"] = False
                     return
                 flow.metadata["mitmagent_generating"] = event.get("generate") is not False
@@ -265,11 +266,11 @@ class ProxyAddon:
                     self.tracker.emit(
                         Alert(
                             "upstream_rejected_rewritten",
-                            "Codex response failed",
-                            "Inspect the CLI error and the capture with mitmagent diff codex.",
+                            "Response failed",
+                            f"Inspect the CLI error and the capture with mitmagent diff {self.adapter.__name__.rpartition('.')[2]}.",
                         )
                     )
-                usage, completed = codex.usage([event])
+                usage, completed = self.adapter.usage([event])
                 self.record_usage(usage, completed)
         except Exception as exc:
             self.rewrite_error(exc)

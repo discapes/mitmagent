@@ -9,6 +9,7 @@ import re
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
 
+from mitmagent import t3
 from mitmagent.alerts import Alert
 from mitmagent.config import PACKAGE_DIR, Profile as BaseProfile, coding_presets
 from mitmagent.harnesses import RequestView
@@ -84,10 +85,7 @@ def select(flow, body: dict, profile, tracker) -> bool:
     raw = metadata.get("x-codex-turn-metadata") or headers.get("x-codex-turn-metadata")
     if raw:
         try:
-            turn = json.loads(raw)
-            if turn.get("thread_source") not in (None, "user"):
-                return False
-            kind = turn.get("request_kind")
+            kind = json.loads(raw).get("request_kind")
         except (ValueError, AttributeError):
             return False
         if kind not in (None, "turn", "prewarm"):
@@ -192,8 +190,8 @@ def _filter_host_skills(text: str) -> str | None:
     return out
 
 
-def _filter_deferred_namespaces(text: str) -> str | None:
-    """Drop built-in ChatGPT Work / TUI deferred namespaces while keeping user MCP namespaces."""
+def _filter_deferred_namespaces(text: str, prefixes: tuple[str, ...]) -> str | None:
+    """Drop deferred namespaces with the given prefixes while keeping the user's MCP namespaces."""
     lines = text.splitlines()
     kept_entries: list[str] = []
     prefix_lines: list[str] = []
@@ -203,7 +201,7 @@ def _filter_deferred_namespaces(text: str) -> str | None:
         if line.startswith("- "):
             seen_entry = True
             name = line[2:].partition(":")[0].strip()
-            if name.startswith(_BUILTIN_DEFERRED_PREFIXES):
+            if name.startswith(prefixes):
                 continue
             kept_entries.append(line)
         elif not seen_entry:
@@ -231,6 +229,8 @@ def _tools(tools: list, profile: Profile, prefix: str = "") -> list:
     for tool in tools:
         name = tool.get("name") or tool.get("type", "")
         qualified = prefix + name
+        if profile.strip_t3 and t3.is_tool(name):
+            continue
         if tool.get("type") == "namespace":
             if qualified in profile.drop_tools:
                 continue
@@ -257,10 +257,16 @@ def _message(item: dict, profile: Profile, cwd: str, *, has_collaboration: bool)
     meta = item.get(_META, {})
     kinds = meta.get("content_item_kinds", [])
     blocks = item.get("content")
-    if not kinds or not isinstance(blocks, list) or len(kinds) != len(blocks):
+    if not isinstance(blocks, list):
         return True
+    labeled = len(kinds) == len(blocks)
+    t3_prefixes = ("mcp__t3_code",) if profile.strip_t3 else ()
     keep = []
-    for i, (kind, block) in enumerate(zip(kinds, blocks)):
+    for i, (kind, block) in enumerate(zip(kinds if labeled else [None] * len(blocks), blocks)):
+        if profile.strip_t3 and isinstance(block.get("text"), str):
+            block["text"] = t3.strip_text(block["text"])
+            if not block["text"]:
+                continue
         if kind == "model.base_instructions" and item.get("role") == "developer":
             prompt = profile.render(block.get("text", ""), cwd)
             if not prompt:
@@ -303,15 +309,16 @@ def _message(item: dict, profile: Profile, cwd: str, *, has_collaboration: bool)
         elif kind == "tools.deferred_namespaces":
             if not profile.keep_mcp_tools:
                 continue
-            if not profile.keep_builtin_apps and isinstance(block.get("text"), str):
-                filtered = _filter_deferred_namespaces(block["text"])
+            prefixes = (*(() if profile.keep_builtin_apps else _BUILTIN_DEFERRED_PREFIXES), *t3_prefixes)
+            if prefixes and isinstance(block.get("text"), str):
+                filtered = _filter_deferred_namespaces(block["text"], prefixes)
                 if not filtered:
                     continue
                 block["text"] = filtered
         keep.append(i)
     if len(keep) != len(blocks):
         item["content"] = [blocks[i] for i in keep]
-        for key in ("content_item_kinds", "content_item_metadata"):
+        for key in ("content_item_kinds", "content_item_metadata") if labeled else ():
             if key in meta:
                 if len(meta[key]) != len(blocks):
                     raise ValueError(f"misaligned Codex {key}")
@@ -332,6 +339,7 @@ def rewrite_request_with_warnings(body: dict, profile: Profile, *, cwd: str) -> 
         and not profile.trim_tool_schemas
         and not profile.drop_builtin_skills
         and profile.keep_builtin_apps
+        and not profile.strip_t3
     ):
         return body, []
     result = copy.deepcopy(body)
@@ -418,6 +426,8 @@ def view(body: dict) -> RequestView:
     for item in body.get("input", []):
         if item.get("type") == "additional_tools":
             tools.update(flatten(item["tools"]))
+        elif item.get("role") in ("developer", "system") and isinstance(item.get("content"), str):
+            system.append(item["content"])
         elif item.get("role") in ("developer", "system") and isinstance(item.get("content"), list):
             system.extend(b.get("text", "") for b in item["content"])
         else:

@@ -70,6 +70,7 @@ class Profile:
     drop_tools: list[str] = field(default_factory=list)
     keep_mcp_tools: bool = True
     strip_tools: bool = False
+    strip_t3: bool = False
     isolated: bool = False
     notify: bool = True
     harness_args: list[str] = field(default_factory=list)
@@ -125,6 +126,7 @@ def coding_presets(cls: type[Profile], harness: str, tools: tuple[str, ...]) -> 
         system_prompt="You are a coding agent. Inspect the workspace, "
         "implement the user's request, and verify your changes.",
         keep_tools=list(tools),
+        strip_t3=True,
     )
     bare = cls(
         name="bare",
@@ -134,6 +136,7 @@ def coding_presets(cls: type[Profile], harness: str, tools: tuple[str, ...]) -> 
         include_skills=False,
         strip_tools=True,
         keep_mcp_tools=False,
+        strip_t3=True,
         isolated=True,
     )
     return {

@@ -237,10 +237,8 @@ def test_codex_http_only_changes_identified_cli_turns(tmp_path):
     flow.request.headers["x-codex-turn-metadata"] = '{"request_kind":"auxiliary"}'
     a.request(flow)
     assert flow.request.content == data
+    # Titles and commit messages from `codex exec --thread-source` carry their task in the user turn.
     flow.request.headers["x-codex-turn-metadata"] = '{"request_kind":"turn","thread_source":"thread_title"}'
-    a.request(flow)
-    assert flow.request.content == data
-    del flow.request.headers["x-codex-turn-metadata"]
     a.request(flow)
     assert json.loads(flow.request.content) == {
         **body,

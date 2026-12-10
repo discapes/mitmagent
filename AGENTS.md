@@ -1,6 +1,6 @@
 # mitmagent
 
-Send up to 94% fewer tokens with every request from Claude Code, Codex and Antigravity:
+Send up to 94% fewer tokens with every request from Claude Code, Codex, Antigravity and pi, run directly or through T3 Code:
 
 - Claude Code: 38k → 2.4k tokens (94% less)
 - Codex: 21k → 1.7k tokens (92% less)
@@ -17,6 +17,7 @@ uv tool install .
 mitmagent agy
 mitmagent claude
 mitmagent codex
+mitmagent pi
 mitmagent claude -p 'Read the failing test and explain the failure.'
 mitmagent codex exec 'Fix the failing parser test.'
 mitmagent --bare --system 'Answer in one sentence.' agy -p 'Explain TLS.'
@@ -29,7 +30,7 @@ For drop-in invocation, put symlinks in a dedicated directory ahead of the nativ
 
 ```sh
 mkdir -p ~/.local/share/mitmagent/bin
-for cli in agy claude codex; do
+for cli in agy claude codex pi; do
     ln -s "$(command -v mitmagent)" "$HOME/.local/share/mitmagent/bin/$cli"
 done
 export PATH="$HOME/.local/share/mitmagent/bin:$PATH"
@@ -44,6 +45,26 @@ codex exec 'Run the parser tests.'
 | agy | Rewrites Google Code Assist conversation turns. Retains the coding tools, MCP tools, project rules and user skills. Removes orchestration and question tools, built-in skills, artifact schemas, message wrappers and repeated nudges. The code profile allows six native tools and recognizes the `mcp_` tool namespace. |
 | Claude Code | Supplies a concise coding prompt via `--system-prompt`, restricts built-in tools (`Bash`, `Read`, `Edit`, `Write`, `Skill`), trims their schemas (`$schema`, plus Bash's git policy, description examples and sandbox override), drops `Skill` when no skills are listed, disables `claude.ai` cloud connectors (`ENABLE_CLAUDEAI_MCP_SERVERS=false`), and filters built-in/synced skills, boilerplate environment and permission-mode lines, auto-attached user context reminders, and `EndConversation` / `advisor` / `DeferredToolPlaceholder` on the wire while keeping user skills, `CLAUDE.md`, local MCP tools, and the billing header intact. Explicit native prompt or tool options take precedence. |
 | Codex | Rewrites Responses API requests over WebSocket or HTTP. Replaces the base instructions with a concise coding prompt, filters flat or namespaced tools, trims the code-mode catalog to shell, patching, terminal input, and image viewing, drops return-field comments from its signatures and `wait` bullets that repeat its parameter descriptions, removes the `request_user_input` question tools, trims `<environment_context>` to `<cwd>` and `<current_date>`, and drops built-in/curated plugin skills, built-in `mcp__codex_apps__*` deferred namespaces, sandbox/escalation instructions, default collaboration-mode boilerplate, and multi-agent blocks when collaboration tools are absent. Retains project rules, user skills, and unrecognized context blocks. Local sessions use the embedded app server so the process that calls the model inherits the proxy. |
+| pi | Rewrites Responses API requests from pi's `openai-codex` and `openai` providers. Supplies the concise coding prompt via `--system-prompt`, which keeps pi's project context, skills and working directory, and drops Anthropic skills synced into `~/.agents/skills/synced`. Keeps the tools pi loads, including extension tools. Sets `NODE_USE_ENV_PROXY=1` so pi's HTTP and WebSocket clients use the proxy. |
+
+### T3 Code
+
+T3 Code starts each harness by name from `PATH`, so the drop-in symlinks wrap its sessions too. The `code` and `bare` profiles (`strip_t3`) remove what T3 adds, leaving requests close to the direct CLI's:
+
+- the `t3-code` MCP tools and their deferred-tool listings, and the `tool_search` tool T3 activates in pi
+- the orchestration, PR-linking, browser, device, background-wait and send-to-user prompt sections, whether appended to the system prompt (Claude, pi), sent as tagged developer items (Codex) or prepended to the prompt with a `<user_request>` wrapper (agy, pi)
+- the image and file metadata in `<t3_context>`; the attachment's path and other context entries stay
+
+T3's `<runtime_info>` note about linking files by absolute path stays, so file references open in T3's viewer. ACP plan mode keeps T3's plan-mode instruction, its only channel to agy. Claude treats T3's `--tools default` as no explicit choice, so the profile's tool list applies. Codex also rewrites T3's title, commit-message and branch-name `codex exec` runs, which T3 marks with its own originator.
+
+Measured on a `hi` turn through T3 Code with personal rules and skills present:
+
+| Harness | Request characters | Tools | Input tokens sent |
+| --- | ---: | ---: | ---: |
+| Claude Code | 109,193 → 18,136 | 89 → 5 | 5,957 |
+| Codex | 116,639 → 20,385 | 14 → 2 | 3,681 |
+| agy | 61,040 → 20,286 | 18 → 6 | 5,237 |
+| pi | 36,938 → 15,734 | 9 → 5 | 3,313 |
 
 Tool filters control the declarations presented to the model. Codex's code-mode runtime can still discover nested tools. Use the harness's permissions and sandbox settings for access control.
 
@@ -61,7 +82,7 @@ The files are the direct output of `mitmagent diff --against passthrough`. Each 
 
 ## Profiles
 
-All three harnesses support `code`, `bare` and `passthrough`. Bare starts in a harness-specific isolated workspace with a minimal prompt and tool catalog. Claude retains its protocol identity. agy and Claude also support `web` for an isolated search session.
+All four harnesses support `code`, `bare` and `passthrough`. Bare starts in a harness-specific isolated workspace with a minimal prompt and tool catalog. Claude retains its protocol identity. agy and Claude also support `web` for an isolated search session.
 
 ```sh
 mitmagent profiles claude
@@ -82,9 +103,9 @@ keep_mcp_tools: false
 system_append: Report defects with file paths and line numbers.
 ```
 
-Common fields include `extends`, `description`, `system_mode` (replace, strip, passthrough), `system_prompt`, `system_file`, `system_append`, `include_rules`, `include_skills`, `keep_tools`, `drop_tools`, `keep_mcp_tools`, `strip_tools`, `isolated`, `notify`, and `harness_args`. Tool names use the native spelling. All prompt templates support `{cwd}` and `{os}` in replace mode. agy also supports `{workspaces}`, `{conversation_id}`, `{session_info}`, `{skills}`, `{skills_section}`, `{rules}`, and `{rules_section}`.
+Common fields include `extends`, `description`, `system_mode` (replace, strip, passthrough), `system_prompt`, `system_file`, `system_append`, `include_rules`, `include_skills`, `keep_tools`, `drop_tools`, `keep_mcp_tools`, `strip_tools`, `strip_t3`, `isolated`, `notify`, and `harness_args`. Tool names use the native spelling. All prompt templates support `{cwd}` and `{os}` in replace mode. agy also supports `{workspaces}`, `{conversation_id}`, `{session_info}`, `{skills}`, `{skills_section}`, `{rules}`, and `{rules_section}`.
 
-All three harnesses support `drop_builtin_skills` (`--no-builtin-skills`). The agy adapter also accepts `drop_skills`, `unwrap_user_messages`, `strip_system_messages` (none, nudges, all), and `skip_monitors` (`--monitors` / `--no-monitors`). Claude accepts `keep_claudeai_mcp`, Codex accepts `keep_builtin_apps`, and all three support `trim_tool_schemas`.
+All four harnesses support `drop_builtin_skills` (`--no-builtin-skills`). The agy adapter also accepts `drop_skills`, `unwrap_user_messages`, `strip_system_messages` (none, nudges, all), and `skip_monitors` (`--monitors` / `--no-monitors`). Claude accepts `keep_claudeai_mcp`, Codex accepts `keep_builtin_apps`, and agy, Claude and Codex support `trim_tool_schemas`.
 
 ## Inspect a run
 
@@ -106,7 +127,7 @@ Request sizes are character counts of serialized JSON. Token counts come from th
 
 The [session launcher](src/mitmagent/session.py) runs a loopback mitmdump, chains an existing HTTPS proxy, supplies the native CA variables, and supervises the proxy and CLI together. Only the selected model hosts are decrypted. [The addon](src/mitmagent/addon.py) handles HTTP and WebSocket events, streaming, captures, and warnings. [Profiles](src/mitmagent/config.py) resolve policy once per invocation. The [harness adapters](src/mitmagent/harnesses) declare their supported profile fields and presets, and own host and request matching, native launch options, wire-format transformations, inspection views, and token accounting.
 
-Supported inference routes are Google's Code Assist stream, Anthropic's first-party Messages API, and the OpenAI/ChatGPT Responses endpoints. Claude's native launch options also apply when using a different provider, but capture and usage accounting require a supported route. With an explicit Codex `--remote`, the remote app server owns inference and its network configuration.
+Supported inference routes are Google's Code Assist stream, Anthropic's first-party Messages API, and the OpenAI/ChatGPT Responses endpoints. pi requests on other providers pass through unchanged. Claude's native launch options also apply when using a different provider, but capture and usage accounting require a supported route. With an explicit Codex `--remote`, the remote app server owns inference and its network configuration.
 
 Codex recognizes base instructions through their protocol metadata, edits the associated metadata arrays together, and preserves incremental response IDs and tool results. It retains the original code-mode description when it cannot recognize the nested signatures. Failed rewrites and missed headless interceptions surface in stderr and the run log. Desktop notifications can be disabled with `--no-notify` or `MITMAGENT_NO_NOTIFY=1`.
 

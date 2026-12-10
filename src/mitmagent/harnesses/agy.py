@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 
 from mitmproxy import http
 
+from mitmagent import t3
 from mitmagent.alerts import Alert, SessionTracker
 from mitmagent.config import PACKAGE_DIR, Profile as BaseProfile
 from mitmagent.harnesses import RequestView
@@ -48,6 +49,7 @@ BUILTIN_PROFILES: dict[str, Profile] = {
         drop_builtin_skills=True,
         strip_system_messages="nudges",
         skip_monitors=True,
+        strip_t3=True,
     ),
     "bare": Profile(
         name="bare",
@@ -58,6 +60,7 @@ BUILTIN_PROFILES: dict[str, Profile] = {
         strip_tools=True,
         strip_system_messages="all",
         skip_monitors=True,
+        strip_t3=True,
         isolated=True,
     ),
     "web": Profile(
@@ -70,6 +73,7 @@ BUILTIN_PROFILES: dict[str, Profile] = {
         keep_mcp_tools=False,
         strip_system_messages="all",
         skip_monitors=True,
+        strip_t3=True,
         isolated=True,
     ),
     "passthrough": Profile(
@@ -247,7 +251,7 @@ def filter_tools(
         kept_decls = []
         for decl in group["functionDeclarations"]:
             name = decl.get("name", "")
-            if not profile.allows_tool(name, external=name.startswith("mcp_")):
+            if (profile.strip_t3 and t3.is_tool(name)) or not profile.allows_tool(name, external=name.startswith("mcp_")):
                 dropped.add(name)
                 continue
             kept_decls.append(trim_tool_schema(decl) if profile.trim_tool_schemas else decl)
@@ -531,6 +535,10 @@ def _rewrite_contents(
                         )
                     if not text:
                         continue
+                if profile.strip_t3:
+                    text = t3.strip_text(text)
+                    if not text:
+                        continue
                 new_parts.append({**part, "text": text})
             elif profile.strip_system_messages == "nudges" and isinstance(part.get("functionResponse"), dict):
                 fr = part["functionResponse"]
@@ -590,6 +598,7 @@ def rewrite_request_with_warnings(
         and not profile.unwrap_user_messages
         and profile.strip_system_messages == "none"
         and not profile.system_append
+        and not profile.strip_t3
     )
     if is_noop:
         return result, warnings
