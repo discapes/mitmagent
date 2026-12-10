@@ -246,6 +246,11 @@ def run_session(profile: Profile, native_args: list[str], harness: str) -> int:
             mitm_cmd.extend(["--set", f"ssl_verify_upstream_trusted_ca={upstream_ca}"])
 
     caller_cwd = str(Path.cwd())
+    adapter = protocol(harness)
+    child_cwd: Path | None = _prepare_isolated_workspace(harness) if profile.isolated else None
+    # Resolve native options first so the addon can check requests against what the CLI was launched with.
+    launch_env: dict[str, str] = {}
+    launch_args = adapter.launch(profile, [*profile.harness_args, *native_args], launch_env, str(child_cwd or caller_cwd))
     mitm_env = {
         **os.environ,
         "MITMAGENT_HARNESS": harness,
@@ -254,6 +259,7 @@ def run_session(profile: Profile, native_args: list[str], harness: str) -> int:
         "MITMAGENT_CWD": caller_cwd,
         "MITMAGENT_CONFIG": json.dumps(profile.to_dict()),
         "MITMAGENT_STATUS": str(status_path),
+        "MITMAGENT_ARGS": json.dumps(launch_args),
     }
     if upstream is None:
         mitm_env.pop("HTTPS_PROXY", None)
@@ -314,11 +320,7 @@ def run_session(profile: Profile, native_args: list[str], harness: str) -> int:
                 return 1
             time.sleep(0.05)
 
-        child_cwd: Path | None = _prepare_isolated_workspace(harness) if profile.isolated else None
-        args = [*profile.harness_args, *native_args]
-
         proxy_url = f"http://127.0.0.1:{port}"
-        adapter = protocol(harness)
         trust_var = adapter.CA_ENV
         bundle_path = dump / ".ca.pem"
         ca_bundle = str(
@@ -345,7 +347,8 @@ def run_session(profile: Profile, native_args: list[str], harness: str) -> int:
             child_env.pop("MITMAGENT_UPSTREAM_SSL_CERT_FILE", None)
         if trust_var:
             child_env[trust_var] = ca_bundle
-        cmd = [binary, *adapter.launch(profile, args, child_env, str(child_cwd or caller_cwd))]
+        child_env.update(launch_env)
+        cmd = [binary, *launch_args]
 
         session_start = time.monotonic()
         try:

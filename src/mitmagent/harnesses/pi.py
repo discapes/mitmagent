@@ -104,6 +104,10 @@ def rewrite_request_with_warnings(body: dict, profile: Profile, *, cwd: str) -> 
     return (body if result == body else result), []
 
 
+def tool_allowed(name: str, profile: Profile) -> bool:
+    return profile.allows_tool(name, external=name.startswith("mcp__"))
+
+
 def _has_flag(args: list[str], *names: str) -> bool:
     return any(arg.partition("=")[0] in names for arg in args)
 

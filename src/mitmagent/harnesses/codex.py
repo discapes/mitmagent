@@ -71,6 +71,14 @@ def matches(path: str) -> bool:
     return path.partition("?")[0] in ("/backend-api/codex/responses", "/v1/responses")
 
 
+def tool_allowed(name: str, profile: Profile) -> bool:
+    """Apply `_tools` to a flattened name such as `functions.exec` or `mcp__github.push`."""
+    external = name.startswith(("mcp__", "mcp."))
+    alias = name.removeprefix("functions.") if name.startswith("functions.") else ""
+    namespace = name.rpartition(".")[0]
+    return namespace not in profile.drop_tools and profile.allows_tool(name, external=external, alias=alias)
+
+
 def select(flow, body: dict, profile, tracker) -> bool:
     if not isinstance(body.get("input"), list) or body.get("type", "response.create") != "response.create":
         return False

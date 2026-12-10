@@ -705,6 +705,10 @@ def _looks_like_chat_payload(body: Any) -> bool:
     return "<identity>" in sys_text or "<user_information>" in sys_text or len(sys_text) > 4000
 
 
+def tool_allowed(name: str, profile: Profile) -> bool:
+    return profile.allows_tool(name, external=name.startswith("mcp_"))
+
+
 def matches(path: str) -> bool:
     return "streamGenerateContent" in path
 

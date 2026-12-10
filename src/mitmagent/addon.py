@@ -13,6 +13,7 @@ from typing import Any
 from mitmproxy import ctx, http, tls
 from mitmproxy.net import encoding as mitm_encoding
 
+from mitmagent import audit
 from mitmagent.alerts import Alert, SessionTracker, atomic_write_json
 from mitmagent.capture import publish_run
 from mitmagent.config import Profile
@@ -222,6 +223,11 @@ class ProxyAddon:
         rewritten, warnings = self.adapter.rewrite_request_with_warnings(body, self.profile, cwd=self.cwd)
         for warning in warnings:
             self.tracker.emit(warning)
+        try:
+            if found := audit.findings(self.adapter.view(rewritten), self.profile, self.adapter):
+                self.tracker.emit(audit.alert(found))
+        except Exception as exc:
+            print(f"[mitmagent] request audit failed: {type(exc).__name__}: {exc}", file=sys.stderr)
         if self.adapter.snapshot(body):
             try:
                 atomic_write_json(self.dump / "original_request.json", body)

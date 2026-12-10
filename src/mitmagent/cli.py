@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 import webbrowser
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from mitmagent import __version__
+from mitmagent import __version__, audit
 from mitmagent.capture import latest_run
 from mitmagent.config import (
     Profile,
+    cache_dir,
     dump_dir,
     list_profiles,
     load_profile,
@@ -64,6 +66,7 @@ Commands:
   profiles HARNESS                  List built-in and custom YAML profiles
   init HARNESS <name>               Create a starter YAML profile in ~/.config/mitmagent/profiles/
   path HARNESS [profile]            Print the capture directory for a profile
+  audit [HARNESS...] [-P profile]   Replay every saved capture through the current rewrite and report kept content
 
 General:
   -h, --help                Show this help (use `mitmagent agy --help` for agy's help)
@@ -324,12 +327,40 @@ def _cmd_path(argv: list[str]) -> int:
     return 0
 
 
+def _cmd_audit(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="mitmagent audit",
+        description="Replay saved captures from every profile through a profile's rewrite and report what it keeps",
+    )
+    parser.add_argument("harness", nargs="*", help=f"One or more of {', '.join(HARNESSES)} (default: all)")
+    parser.add_argument("-P", "--profile", type=validate_name, default="code")
+    args = parser.parse_args(argv)
+    if unknown := set(args.harness) - set(HARNESSES):
+        parser.error(f"unknown harness: {', '.join(sorted(unknown))}")
+    flagged = 0
+    for harness in args.harness or HARNESSES:
+        adapter = protocol(harness)
+        profile = load_profile(args.profile, harness=harness)
+        if hasattr(adapter, "launched_tools"):
+            adapter._LAUNCHED_TOOLS = adapter.launched_tools(adapter.launch(profile, [], {}, str(Path.cwd())))
+        captures = sorted((cache_dir() / harness).glob("*/run-*/original_request.json"))
+        for capture in captures:
+            body = json.loads(capture.read_text())
+            rewritten, _ = adapter.rewrite_request_with_warnings(body, profile, cwd=str(Path.cwd()))
+            if found := audit.findings(adapter.view(rewritten), profile, adapter):
+                flagged += 1
+                print(f"{capture.parent}: {audit.alert(found).detail}")
+        print(f"{harness}: {len(captures)} captures replayed with {args.profile}")
+    return 1 if flagged else 0
+
+
 _SUBCOMMANDS = {
     "stats": _cmd_stats,
     "diff": _cmd_diff,
     "profiles": _cmd_profiles,
     "init": _cmd_init,
     "path": _cmd_path,
+    "audit": _cmd_audit,
 }
 
 

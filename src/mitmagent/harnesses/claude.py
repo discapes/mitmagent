@@ -121,6 +121,31 @@ def _synced_builtin_skills() -> set[str]:
 _DROPPED_SKILLS = BUILTIN_SKILLS | _synced_builtin_skills()
 
 
+def launched_tools(args: list[str]) -> frozenset[str] | None:
+    """Built-in tools named by `--tools`, or None when Claude uses its default set."""
+    value = None
+    for i, arg in enumerate(args):
+        if arg == "--":
+            break
+        if arg.startswith("--tools="):
+            value = arg.partition("=")[2]
+        elif arg == "--tools" and i + 1 < len(args):
+            value = args[i + 1]
+    if value is None or value == "default":
+        return None
+    return frozenset(filter(None, re.split(r"[\s,]+", value)))
+
+
+# A resumed session declares the tools it started with, whatever `--tools` says, so the launch value is enforced here.
+_LAUNCHED_TOOLS = launched_tools(json.loads(os.environ.get("MITMAGENT_ARGS", "[]")))
+
+
+def tool_allowed(name: str, profile: Profile) -> bool:
+    if name.startswith("mcp__"):
+        return profile.keep_mcp_tools and not profile.strip_tools
+    return _LAUNCHED_TOOLS is None or name in _LAUNCHED_TOOLS or name == "DeferredToolPlaceholder"
+
+
 def matches(path: str) -> bool:
     return path.partition("?")[0] == "/v1/messages"
 
@@ -217,8 +242,14 @@ def _clean_system_message(text: str, profile: Profile, builtin_skills: set[str] 
         text = _ENV_BOILERPLATE_RE.sub("", text)
         text = _MODEL_LINE_RE.sub("\n\n", text)
         text = _PERMISSION_MODE_RE.sub("", text)
+        searchable = _LAUNCHED_TOOLS is None or "ToolSearch" in _LAUNCHED_TOOLS
         text, has_deferred = _filter_tool_list(
-            text, _DEFERRED_HEADER, lambda name: name in _DROPPED_DEFERRED_TOOLS or (profile.strip_t3 and t3.is_tool(name))
+            text,
+            _DEFERRED_HEADER,
+            lambda name: not searchable
+            or name in _DROPPED_DEFERRED_TOOLS
+            or (profile.strip_t3 and t3.is_tool(name))
+            or not tool_allowed(name, profile),
         )
         text = re.sub(r"\n{3,}", "\n\n", text).strip()
     if profile.drop_builtin_skills:
@@ -325,7 +356,12 @@ def rewrite_request_with_warnings(body: dict, profile: Profile, *, cwd: str):
 
         def dropped(tool: dict) -> bool:
             name = str(tool.get("name", ""))
-            return name in to_drop or (profile.strip_t3 and t3.is_tool(name) and name not in explicit_keep)
+            builtin = "type" not in tool and not name.startswith("mcp__")
+            return (
+                name in to_drop
+                or (profile.strip_t3 and t3.is_tool(name) and name not in explicit_keep)
+                or (builtin and not tool_allowed(name, profile))
+            )
 
         result["tools"] = [
             _trim_tool(t) if profile.trim_tool_schemas and isinstance(t, dict) else t

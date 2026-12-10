@@ -55,6 +55,8 @@ T3 Code starts each harness by name from `PATH`, so the drop-in symlinks wrap it
 - the orchestration, PR-linking, browser, device, background-wait and send-to-user prompt sections, whether appended to the system prompt (Claude, pi), sent as tagged developer items (Codex) or prepended to the prompt with a `<user_request>` wrapper (agy, pi)
 - the image and file metadata in `<t3_context>`; the attachment's path and other context entries stay
 
+Claude Code re-declares a resumed session's original tools whatever `--tools` says, and T3 resumes a thread's session whenever it starts a new Claude process. mitmagent therefore drops built-in tools that are missing from the `--tools` value Claude was launched with, and the deferred-tool list when `ToolSearch` is among them.
+
 T3's `<runtime_info>` note about linking files by absolute path stays, so file references open in T3's viewer. ACP plan mode keeps T3's plan-mode instruction, its only channel to agy. Claude treats T3's `--tools default` as no explicit choice, so the profile's tool list applies. Codex also rewrites T3's title, commit-message and branch-name `codex exec` runs, which T3 marks with its own originator.
 
 Measured on a `hi` turn through T3 Code with personal rules and skills present:
@@ -65,6 +67,10 @@ Measured on a `hi` turn through T3 Code with personal rules and skills present:
 | Codex | 116,639 → 20,385 | 14 → 2 | 3,681 |
 | agy | 61,040 → 20,286 | 18 → 6 | 5,237 |
 | pi | 36,938 → 15,734 | 9 → 5 | 3,313 |
+
+### Checking what is sent
+
+Rewrites edit the places each harness is known to put content. After every rewrite, mitmagent also reads the outgoing request as a whole: tools the profile or Claude's `--tools` excludes, T3 tool names in system text, and T3 prompt markers raise an `unremoved_content` warning with a desktop notification, whichever channel they arrived through. `mitmagent audit [HARNESS...] [-P profile]` replays every saved capture, from all profiles, through the current rewrite and exits with status 1 if any request would still carry such content. Run it after changing a rewrite.
 
 Tool filters control the declarations presented to the model. Codex's code-mode runtime can still discover nested tools. Use the harness's permissions and sandbox settings for access control.
 
@@ -146,6 +152,7 @@ mitmagent is intended for use with the harness's bypass-permissions mode. The pr
 uv tool install --editable .
 uv sync
 uv run pytest
+mitmagent audit
 uv build
 ```
 
