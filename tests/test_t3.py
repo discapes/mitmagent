@@ -171,3 +171,26 @@ def test_pi_selects_own_requests_and_drops_t3_additions(tmp_path):
     assert args == ["--mode", "rpc", "--system-prompt", "Title helper"]
     assert env["NODE_USE_ENV_PROXY"] == "1"
     assert pi.launch(p, ["--mode", "rpc"], {}, "/work")[:2] == ["--system-prompt", p.prompt("/work")]
+
+
+def test_claude_drops_late_t3_tool_additions(tmp_path):
+    p = profile("code", "claude", tmp_path)
+    added = "The following tools just became available and are ready to use:\n"
+
+    def addition(name):
+        return {"type": "tool_addition", "tool": {"type": "tool_definition", "definition": {"name": name}}}
+
+    body = {
+        "stream": True,
+        "system": [{"type": "text", "text": "x-anthropic-billing-header: cc_prompt_id=1"}],
+        "messages": [
+            {"role": "user", "content": [{"type": "text", "text": "hi"}]},
+            {"role": "system", "content": [{"type": "text", "text": f"{added}mcp__t3-code__html_render\nmcp__github__push"}, addition("mcp__t3-code__html_render"), addition("mcp__github__push")]},
+            {"role": "system", "content": [{"type": "text", "text": f"{added}mcp__t3-code__html_render"}, addition("mcp__t3-code__html_render")]},
+        ],
+        "tools": [{"name": "Bash", "input_schema": {}}],
+    }
+    result, _ = claude.rewrite_request_with_warnings(body, p, cwd="/work")
+    assert result["messages"][1:] == [
+        {"role": "system", "content": [{"type": "text", "text": f"{added}mcp__github__push"}, addition("mcp__github__push")]}
+    ]

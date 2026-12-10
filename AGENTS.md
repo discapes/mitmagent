@@ -80,6 +80,13 @@ The files are the direct output of `mitmagent diff --against passthrough`. Each 
 | [Claude Code](docs/claude-diff.html) | 37,810 → 2,379 (-93.7%) | 117,033 → 14,244 | 15 → 4 |
 | [Codex CLI](docs/codex-diff.html) | 20,740 → 1,655 (-92.0%) | 101,587 → 10,457 | 12 → 2 |
 
+`scripts/request-diffs --t3` produces the same reports for sessions started through T3 Code, using a private T3 data directory with the desktop provider settings. Add harness names, such as `--t3 claude codex`, to capture only those.
+
+| Through T3 Code | Input tokens | Tools |
+| --- | ---: | ---: |
+| [Claude Code](docs/t3-claude-diff.html) | 39,783 → 2,650 (-93.3%) | 17 → 4 |
+| [Codex CLI](docs/t3-codex-diff.html) | 20,841 → 1,748 (-91.6%) | 14 → 2 |
+
 ## Profiles
 
 All four harnesses support `code`, `bare` and `passthrough`. Bare starts in a harness-specific isolated workspace with a minimal prompt and tool catalog. Claude retains its protocol identity. agy and Claude also support `web` for an isolated search session.

@@ -81,6 +81,8 @@ BUILTIN_PROFILES["web"] = replace(
 
 _SKILLS_HEADER = "The following skills are available for use with the Skill tool:\n"
 _DEFERRED_HEADER = "The following deferred tools are now available via ToolSearch."
+# Claude Code announces tools that join a running or resumed session, such as late MCP servers.
+_ADDED_HEADER = "The following tools just became available and are ready to use:"
 _DROPPED_DEFERRED_TOOLS = frozenset({"EndConversation"})
 _DROPPED_WIRE_TOOLS = frozenset({"advisor", "DeferredToolPlaceholder", "EndConversation"})
 _ENV_BOILERPLATE_RE = re.compile(
@@ -185,11 +187,11 @@ def _filter_skills_section(text: str, builtin_skills: set[str] | frozenset[str])
     return f"{before.rstrip()}\n\n{after.lstrip()}" if after.strip() else before.rstrip()
 
 
-def _filter_deferred_tools_section(text: str, strip_t3: bool) -> tuple[str, bool]:
-    """Drop unwanted deferred tools (e.g. EndConversation); return (text, has_remaining_deferred)."""
-    if _DEFERRED_HEADER not in text:
+def _filter_tool_list(text: str, header: str, drop) -> tuple[str, bool]:
+    """Drop entries from the tool-name list after `header`; return (text, has_remaining_entries)."""
+    if header not in text:
         return text, False
-    before, _, rest = text.partition(_DEFERRED_HEADER)
+    before, _, rest = text.partition(header)
     header_line, _, tail = rest.partition("\n")
     lines = tail.splitlines(keepends=True)
     idx = 0
@@ -200,24 +202,24 @@ def _filter_deferred_tools_section(text: str, strip_t3: bool) -> tuple[str, bool
         entries.append(lines[idx])
         idx += 1
     after = "".join(lines[idx:])
-    kept = []
-    for line in entries:
-        name = line.strip().partition(":")[0].strip()
-        if name not in _DROPPED_DEFERRED_TOOLS and not (strip_t3 and t3.is_tool(name)):
-            kept.append(line)
+    kept = [line for line in entries if not drop(line.strip().partition(":")[0].strip())]
     if kept:
-        return f"{before}{_DEFERRED_HEADER}{header_line}\n{''.join(kept)}{after}", True
+        return f"{before}{header}{header_line}\n{''.join(kept)}{after}", True
     cleaned = f"{before.rstrip()}\n\n{after.lstrip()}" if after.strip() else before.rstrip()
     return cleaned, False
 
 
 def _clean_system_message(text: str, profile: Profile, builtin_skills: set[str] | frozenset[str]) -> tuple[str, bool]:
     has_deferred = _DEFERRED_HEADER in text
+    if profile.strip_t3:
+        text, _ = _filter_tool_list(text, _ADDED_HEADER, t3.is_tool)
     if profile.system_mode != "passthrough":
         text = _ENV_BOILERPLATE_RE.sub("", text)
         text = _MODEL_LINE_RE.sub("\n\n", text)
         text = _PERMISSION_MODE_RE.sub("", text)
-        text, has_deferred = _filter_deferred_tools_section(text, profile.strip_t3)
+        text, has_deferred = _filter_tool_list(
+            text, _DEFERRED_HEADER, lambda name: name in _DROPPED_DEFERRED_TOOLS or (profile.strip_t3 and t3.is_tool(name))
+        )
         text = re.sub(r"\n{3,}", "\n\n", text).strip()
     if profile.drop_builtin_skills:
         text = _filter_skills_section(text, builtin_skills)
@@ -250,6 +252,13 @@ def _trim_tool(tool: dict) -> dict:
     if isinstance(desc, dict) and isinstance(desc.get("description"), str):
         desc["description"] = _BASH_DESCRIPTION_EXAMPLES.sub("", desc["description"])
     return tool
+
+
+def _is_t3_addition(block) -> bool:
+    if not isinstance(block, dict) or block.get("type") != "tool_addition":
+        return False
+    definition = (block.get("tool") or {}).get("definition") or {}
+    return t3.is_tool(str(definition.get("name", "")))
 
 
 def _clean_user_blocks(content: list, profile: Profile) -> list:
@@ -285,6 +294,10 @@ def rewrite_request_with_warnings(body: dict, profile: Profile, *, cwd: str):
         # The interactive CLI sends a list of blocks; SDK clients such as T3 Code send a string.
         if role == "system":
             blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content
+            if profile.strip_t3 and isinstance(blocks, list):
+                blocks = [b for b in blocks if not _is_t3_addition(b)]
+                if not isinstance(content, str):
+                    msg["content"] = blocks
             for block in blocks if isinstance(blocks, list) else ():
                 if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
                     block["text"], block_has_deferred = _clean_system_message(block["text"], profile, builtin_skills)
@@ -292,11 +305,14 @@ def rewrite_request_with_warnings(body: dict, profile: Profile, *, cwd: str):
                     has_skills = has_skills or _SKILLS_HEADER in block["text"]
             if isinstance(content, str):
                 msg["content"] = blocks[0]["text"]
+            elif isinstance(blocks, list):
+                msg["content"] = [b for b in blocks if not (isinstance(b, dict) and b.get("type") == "text" and not b.get("text"))]
         elif role == "user":
             if isinstance(content, list):
                 msg["content"] = _clean_user_blocks(content, profile)
             elif isinstance(content, str) and profile.strip_t3:
                 msg["content"] = t3.strip_text(content) or content
+    result["messages"] = [m for m in result.get("messages", []) if m.get("role") != "system" or m.get("content")]
     if isinstance(result.get("tools"), list):
         explicit_keep = set(profile.keep_tools or ())
         to_drop: set[str] = set()
