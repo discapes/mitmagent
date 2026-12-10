@@ -6,6 +6,7 @@ import json
 import os
 import re
 import sys
+import time
 import traceback
 from pathlib import Path
 from typing import Any
@@ -223,12 +224,21 @@ class ProxyAddon:
         rewritten, warnings = self.adapter.rewrite_request_with_warnings(body, self.profile, cwd=self.cwd)
         for warning in warnings:
             self.tracker.emit(warning)
+        found: list[str] = []
         try:
-            if found := audit.findings(self.adapter.view(rewritten), self.profile, self.adapter):
+            view = self.adapter.view(rewritten)
+            if found := audit.findings(view, self.profile, self.adapter):
                 self.tracker.emit(audit.alert(found))
         except Exception as exc:
+            view = None
             print(f"[mitmagent] request audit failed: {type(exc).__name__}: {exc}", file=sys.stderr)
         if self.adapter.snapshot(body):
+            if view is not None:
+                self.log_turn(
+                    tools=len(view.tools),
+                    overhead_chars=len(view.system) + len(json.dumps(list(view.tools.values()), ensure_ascii=False)),
+                    findings=found,
+                )
             try:
                 atomic_write_json(self.dump / "original_request.json", body)
                 atomic_write_json(self.dump / "request.json", rewritten)
@@ -284,8 +294,17 @@ class ProxyAddon:
                 message.drop()
                 flow.kill()
 
+    def log_turn(self, **record: Any) -> None:
+        """Append one line per full request and per response, so a review sees every turn of the run."""
+        try:
+            with open(self.dump / "turns.jsonl", "a") as log:
+                log.write(json.dumps({"time": time.time(), **record}) + "\n")
+        except OSError as exc:
+            self.tracker.emit(Alert("capture_write_error", "Failed to log turn", str(exc)))
+
     def record_usage(self, usage: dict | None, completed: bool) -> None:
         if usage:
+            self.log_turn(usage=usage)
             atomic_write_json(self.dump / "usage.json", usage)
             self.session_stats["turns"] += 1
             for key in self.session_stats.keys() - {"turns"}:

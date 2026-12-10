@@ -7,6 +7,7 @@ import json
 import os
 import sys
 import webbrowser
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -23,7 +24,7 @@ from mitmagent.config import (
     validate_name,
 )
 from mitmagent.harnesses import HARNESSES, protocol
-from mitmagent.inspect import format_stats, render_diff_html
+from mitmagent.inspect import format_stats, render_diff_html, summarize_runs
 from mitmagent.session import run_session
 
 HELP_TEXT = f"""mitmagent {__version__} — Lean coding sessions for agy, Claude Code, and Codex
@@ -66,6 +67,7 @@ Commands:
   profiles HARNESS                  List built-in and custom YAML profiles
   init HARNESS <name>               Create a starter YAML profile in ~/.config/mitmagent/profiles/
   path HARNESS [profile]            Print the capture directory for a profile
+  runs [HARNESS...] [--days N]      List recent runs: tools and overhead sent, tokens, warnings
   audit [HARNESS...] [-P profile]   Replay every saved capture through the current rewrite and report kept content
 
 General:
@@ -327,6 +329,23 @@ def _cmd_path(argv: list[str]) -> int:
     return 0
 
 
+def _harness_list(parser: argparse.ArgumentParser, names: list[str]) -> tuple[str, ...]:
+    if unknown := set(names) - set(HARNESSES):
+        parser.error(f"unknown harness: {', '.join(sorted(unknown))}")
+    return tuple(names) or HARNESSES
+
+
+def _cmd_runs(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="mitmagent runs", description="List recent runs with the tools and overhead they sent, tokens and warnings"
+    )
+    parser.add_argument("harness", nargs="*", help=f"One or more of {', '.join(HARNESSES)} (default: all)")
+    parser.add_argument("--days", type=float, default=7, help="Show runs active in this many days (default: 7)")
+    args = parser.parse_args(argv)
+    print(summarize_runs(cache_dir(), _harness_list(parser, args.harness), args.days), end="")
+    return 0
+
+
 def _cmd_audit(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
         prog="mitmagent audit",
@@ -335,21 +354,19 @@ def _cmd_audit(argv: list[str]) -> int:
     parser.add_argument("harness", nargs="*", help=f"One or more of {', '.join(HARNESSES)} (default: all)")
     parser.add_argument("-P", "--profile", type=validate_name, default="code")
     args = parser.parse_args(argv)
-    if unknown := set(args.harness) - set(HARNESSES):
-        parser.error(f"unknown harness: {', '.join(sorted(unknown))}")
     flagged = 0
-    for harness in args.harness or HARNESSES:
+    for harness in _harness_list(parser, args.harness):
         adapter = protocol(harness)
         profile = load_profile(args.profile, harness=harness)
-        if hasattr(adapter, "launched_tools"):
-            adapter._LAUNCHED_TOOLS = adapter.launched_tools(adapter.launch(profile, [], {}, str(Path.cwd())))
+        launched_with = getattr(adapter, "launched_with", lambda _: nullcontext())
         captures = sorted((cache_dir() / harness).glob("*/run-*/original_request.json"))
-        for capture in captures:
-            body = json.loads(capture.read_text())
-            rewritten, _ = adapter.rewrite_request_with_warnings(body, profile, cwd=str(Path.cwd()))
-            if found := audit.findings(adapter.view(rewritten), profile, adapter):
-                flagged += 1
-                print(f"{capture.parent}: {audit.alert(found).detail}")
+        with launched_with(adapter.launch(profile, [], {}, str(Path.cwd()))):
+            for capture in captures:
+                body = json.loads(capture.read_text())
+                rewritten, _ = adapter.rewrite_request_with_warnings(body, profile, cwd=str(Path.cwd()))
+                if found := audit.findings(adapter.view(rewritten), profile, adapter):
+                    flagged += 1
+                    print(f"{capture.parent}: {audit.alert(found).detail}")
         print(f"{harness}: {len(captures)} captures replayed with {args.profile}")
     return 1 if flagged else 0
 
@@ -360,6 +377,7 @@ _SUBCOMMANDS = {
     "profiles": _cmd_profiles,
     "init": _cmd_init,
     "path": _cmd_path,
+    "runs": _cmd_runs,
     "audit": _cmd_audit,
 }
 

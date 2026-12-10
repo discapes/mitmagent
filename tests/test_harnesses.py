@@ -2,6 +2,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from mitmproxy.test import tflow
@@ -9,7 +10,7 @@ from mitmproxy.websocket import WebSocketMessage
 
 from mitmagent.addon import ProxyAddon
 from mitmagent.alerts import SessionTracker
-from mitmagent.capture import finish_run, latest_run, publish_run, start_run
+from mitmagent.capture import RETENTION_DAYS, finish_run, latest_run, publish_run, start_run
 from mitmagent.cli import parse_run_args, resolve_profile
 from mitmagent.config import load_profile
 from mitmagent.harnesses import claude, codex
@@ -385,16 +386,26 @@ def test_codex_filters_builtin_skills_apps_multi_agent_and_default_mode(tmp_path
     assert "mcp__codex_apps__pets" not in deferred_out and "mcp__codex_tui" not in deferred_out
 
 
-def test_capture_cleanup_keeps_active_and_published_runs(tmp_path):
-    active = start_run(tmp_path)
+def test_capture_cleanup_deletes_only_idle_runs_past_retention(tmp_path):
+    def age(run, days):
+        stamp = time.time() - days * 86400
+        for path in (*run.iterdir(), run):
+            os.utime(path, (stamp, stamp))
+
     published = start_run(tmp_path)
     publish_run(published)
     finish_run(published)
-    for _ in range(5):
-        finish_run(start_run(tmp_path))
-    assert active.is_dir()
+    recent, old, live = (start_run(tmp_path) for _ in range(3))
+    finish_run(recent)
+    finish_run(old)
+    crashed = start_run(tmp_path)
+    (crashed / "run.json").write_text(json.dumps({"pid": 2**22 + 12345}))
+    for run in (published, old, live, crashed):
+        age(run, RETENTION_DAYS + 1)
+    age(recent, RETENTION_DAYS - 1)
+    finish_run(start_run(tmp_path))
+    assert [run.is_dir() for run in (published, recent, old, live, crashed)] == [True, True, False, True, False]
     assert latest_run(tmp_path) == published
-    assert published.is_dir()
 
 
 def test_claude_trims_tool_schemas_and_drops_skill_without_listing(tmp_path):

@@ -7,6 +7,7 @@ import json
 import os
 import re
 from collections.abc import Iterable
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -138,6 +139,17 @@ def launched_tools(args: list[str]) -> frozenset[str] | None:
 
 # A resumed session declares the tools it started with, whatever `--tools` says, so the launch value is enforced here.
 _LAUNCHED_TOOLS = launched_tools(json.loads(os.environ.get("MITMAGENT_ARGS", "[]")))
+
+
+@contextmanager
+def launched_with(args: list[str]):
+    """Apply another run's launch options, for inspecting its captures."""
+    global _LAUNCHED_TOOLS
+    saved, _LAUNCHED_TOOLS = _LAUNCHED_TOOLS, launched_tools(args)
+    try:
+        yield
+    finally:
+        _LAUNCHED_TOOLS = saved
 
 
 def tool_allowed(name: str, profile: Profile) -> bool:

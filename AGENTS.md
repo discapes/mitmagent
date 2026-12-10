@@ -123,6 +123,7 @@ All four harnesses support `drop_builtin_skills` (`--no-builtin-skills`). The ag
 ## Inspect a run
 
 ```sh
+mitmagent runs --days 7
 mitmagent stats codex
 mitmagent path codex
 mitmagent diff codex --open
@@ -134,7 +135,9 @@ mitmagent stats claude --against passthrough
 mitmagent diff claude --against passthrough --open
 ```
 
-Request sizes are character counts of serialized JSON. Token counts come from the provider. For incremental protocols, inspection retains the latest request containing the prompt or tool catalog. Usage includes subsequent tool-result inferences. Each run has its own private directory under `~/.cache/mitmagent/<harness>/<profile>/` (or the XDG cache), so concurrent sessions have separate logs, requests, and totals. `path` resolves the selected profile's current capture.
+Request sizes are character counts of serialized JSON. Token counts come from the provider. For incremental protocols, inspection retains the latest request containing the prompt or tool catalog. Usage includes subsequent tool-result inferences. Each run has its own private directory under `~/.cache/mitmagent/<harness>/<profile>/` (or the XDG cache), so concurrent sessions have separate logs, requests, and totals. A run keeps its working directory and launch options (`run.json`), its latest original and sent request, one line per request and response (`turns.jsonl`) and its warnings. Runs idle for more than 14 days are deleted when another run of the same harness and profile finishes. `path` resolves the selected profile's current capture.
+
+`runs` lists each run with an inference: turns, the largest tool count and prompt-and-tool overhead it sent, its largest input token count, its warnings, and anything its last sent request still contained that the profile removes. Compare the overhead with `passthrough` rows and the request diffs. Runs without model requests, such as version probes, are counted but not listed.
 
 ## Architecture and compatibility
 

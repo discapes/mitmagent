@@ -20,7 +20,7 @@ from mitmagent.alerts import (
     format_warning_lines,
     send_notification,
 )
-from mitmagent.capture import finish_run, start_run
+from mitmagent.capture import finish_run, run_info, start_run
 from mitmagent.config import PACKAGE_DIR, Profile, data_dir, dump_dir
 from mitmagent.harnesses import protocol
 
@@ -218,7 +218,9 @@ def run_session(profile: Profile, native_args: list[str], harness: str) -> int:
         return 127
     if native_args in (["--help"], ["-h"], ["--version"]):
         return subprocess.call([binary, *native_args])
-    dump = start_run(dump_dir(profile.name, harness))
+    dump = start_run(
+        dump_dir(profile.name, harness), {"harness": harness, "profile": profile.name, "cwd": str(Path.cwd())}
+    )
     port = _free_port()
     log_path = dump / "mitm.log"
     status_path = dump / ".status.json"
@@ -251,6 +253,7 @@ def run_session(profile: Profile, native_args: list[str], harness: str) -> int:
     # Resolve native options first so the addon can check requests against what the CLI was launched with.
     launch_env: dict[str, str] = {}
     launch_args = adapter.launch(profile, [*profile.harness_args, *native_args], launch_env, str(child_cwd or caller_cwd))
+    (dump / "run.json").write_text(json.dumps({**run_info(dump), "args": launch_args}))
     mitm_env = {
         **os.environ,
         "MITMAGENT_HARNESS": harness,

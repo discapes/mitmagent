@@ -97,11 +97,33 @@ def test_audit_command_fails_on_a_capture_that_keeps_removed_content(tmp_path, m
     run.mkdir(parents=True)
     (run / "original_request.json").write_text(json.dumps(resumed_claude_body()))
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
-    # The command sets the launched tools for its one-shot process; restore them for later tests.
-    monkeypatch.setattr(claude, "_LAUNCHED_TOOLS", claude._LAUNCHED_TOOLS)
     monkeypatch.setattr(claude, "rewrite_request_with_warnings", lambda body, profile, cwd: (body, []))
     try:
         main(["audit", "claude"])
     except SystemExit as exc:
         assert exc.code == 1
     assert "tool Artifact" in capsys.readouterr().out
+
+
+def test_runs_summary_reports_each_turn_and_skips_idle_runs(tmp_path):
+    from mitmagent.capture import start_run
+    from mitmagent.inspect import summarize_runs
+
+    directory = tmp_path / "claude" / "code"
+    run = start_run(directory, {"profile": "code", "cwd": "/work/app", "args": ["--tools=Bash,Read"]})
+    turns = [
+        {"tools": 2, "overhead_chars": 1200, "findings": []},
+        {"usage": {"promptTokenCount": 2400}},
+        {"tools": 3, "overhead_chars": 9000, "findings": ["tool Artifact"]},
+        {"usage": {"promptTokenCount": 9100}},
+    ]
+    (run / "turns.jsonl").write_text("".join(json.dumps(t) + "\n" for t in turns))
+    (run / "session.json").write_text(json.dumps({"turns": 2}))
+    (run / "warnings.json").write_text(json.dumps([{"code": "unremoved_content", "count": 1}]))
+    (run / "request.json").write_text(json.dumps(resumed_claude_body()))
+    start_run(directory, {"profile": "code"})
+
+    lines = summarize_runs(tmp_path, ("claude", "codex"), 7).splitlines()
+    assert lines[0] == "claude: 1 runs in the last 7 days, 1 without model requests"
+    assert lines[2].split()[2:8] == ["code", "2", "3", "9,000", "9,100", "/work/app"]
+    assert lines[2].endswith("unremoved_content×1; sent 3 removable: tool Artifact, tool mcp__t3-code__html_render, listed mcp__t3-code__html_render")

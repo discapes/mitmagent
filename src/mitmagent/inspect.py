@@ -6,13 +6,18 @@ import difflib
 import html
 import json
 import re
+import time
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from string import Template
 from typing import Any
 
+from mitmagent import audit
 from mitmagent.alerts import format_warning_lines
-from mitmagent.harnesses import RequestView, agy, claude, codex
+from mitmagent.capture import last_activity, run_info
+from mitmagent.config import load_profile
+from mitmagent.harnesses import RequestView, agy, claude, codex, protocol
 
 
 @dataclass
@@ -388,3 +393,87 @@ def render_diff_html(profile: str, *, base_dump: Path, baseline: Path | None = N
         tools=tool_groups_html or '<p class="empty">No tools declared.</p>',
         messages=messages,
     )
+
+
+def _read_jsonl(path: Path) -> list[dict[str, Any]]:
+    if not path.is_file():
+        return []
+    records = []
+    for line in path.read_text().splitlines():
+        try:
+            records.append(json.loads(line))
+        except ValueError:
+            continue
+    return records
+
+
+def _sent_findings(run: Path, harness: str, info: dict[str, Any]) -> list[str]:
+    """Check the run's last sent request against its profile and launch options."""
+    sent = run / "request.json"
+    if not sent.is_file():
+        return []
+    adapter = protocol(harness)
+    try:
+        profile = load_profile(info.get("profile") or run.parent.name, harness=harness)
+    except (SystemExit, ValueError, FileNotFoundError):
+        return []
+    args = info.get("args")
+    launched_with = getattr(adapter, "launched_with", lambda _: nullcontext())
+    with launched_with(args if args is not None else adapter.launch(profile, [], {}, "/")):
+        return audit.findings(adapter.view(json.loads(sent.read_text())), profile, adapter)
+
+
+def summarize_runs(cache: Path, harnesses: tuple[str, ...], days: float) -> str:
+    """One row per run active in the last `days`: what it sent, what it cost, and what went wrong."""
+    home = str(Path.home())
+    cutoff = time.time() - days * 86400
+    lines: list[str] = []
+    for harness in harnesses:
+        rows: list[tuple[str, ...]] = []
+        idle = 0
+        runs = [run for run in (cache / harness).glob("*/run-*") if run.is_dir() and last_activity(run) >= cutoff]
+        for run in sorted(runs, key=last_activity):
+            info = run_info(run)
+            turns = _read_jsonl(run / "turns.jsonl")
+            requests = [t for t in turns if "tools" in t]
+            usages = [t["usage"] for t in turns if "usage" in t]
+            if not requests and (run / "request.json").is_file():
+                view = _view(json.loads((run / "request.json").read_text()))
+                overhead = len(view.system) + len(json.dumps(list(view.tools.values()), ensure_ascii=False))
+                requests = [{"tools": len(view.tools), "overhead_chars": overhead}]
+            if not usages and (run / "usage.json").is_file():
+                usages = [json.loads((run / "usage.json").read_text())]
+            issues = [f"{w['code']}×{w.get('count', 1)}" for w in load_warnings("", base_dump=run)]
+            if not requests and not usages and not issues:
+                # Probes such as `--version` or `mcp list` start a run without calling the model.
+                idle += 1
+                continue
+            if found := _sent_findings(run, harness, info):
+                issues.append(f"sent {len(found)} removable: {', '.join(found[:3])}")
+            session = json.loads((run / "session.json").read_text()) if (run / "session.json").is_file() else {}
+
+            def most(key: str, records: list[dict[str, Any]]) -> str:
+                values = [int(record.get(key, 0)) for record in records]
+                return f"{max(values):,d}" if values else "-"
+
+            rows.append((
+                time.strftime("%m-%d %H:%M", time.localtime(last_activity(run))),
+                str(info.get("profile") or run.parent.name),
+                str(session.get("turns", len(usages))),
+                most("tools", requests),
+                most("overhead_chars", requests),
+                most("promptTokenCount", usages),
+                str(info.get("cwd", "")).replace(home, "~", 1) or "-",
+                "; ".join(issues) or "-",
+            ))
+        if not rows and not idle:
+            continue
+        lines.append(f"{harness}: {len(rows)} runs in the last {days:g} days" + (f", {idle} without model requests" if idle else ""))
+        header = ("Last active", "Profile", "Turns", "Tools", "Overhead", "Max input", "Folder", "Issues")
+        widths = [max(len(row[i]) for row in (header, *rows)) for i in range(len(header) - 1)]
+        right = {2, 3, 4, 5}
+        for row in (header, *rows):
+            cells = [cell.rjust(widths[i]) if i in right else cell.ljust(widths[i]) for i, cell in enumerate(row[:-1])]
+            lines.append("  " + "  ".join([*cells, row[-1]]))
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n" if lines else f"No runs in the last {days:g} days.\n"
