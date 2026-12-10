@@ -140,6 +140,8 @@ def _report_session_issues(
         )
     elif status_data is not None and native_rc == 0:
         chat_requests = int(status_data.get("chat_requests", 0))
+        # Inference requests the adapter left alone on purpose, such as Codex title threads, count as reached.
+        model_requests = int(status_data.get("model_requests", 0))
         connect_hosts = status_data.get("connect_hosts", [])
         has_connects = isinstance(connect_hosts, list) and len(connect_hosts) > 0
         is_prompt_run = any(
@@ -148,7 +150,7 @@ def _report_session_issues(
         if harness == "codex":
             is_prompt_run = any(a in ("exec", "e") for a in native_args)
         is_meta_run = any(a in ("-h", "--help", "-v", "--version") for a in native_args)
-        if chat_requests == 0 and is_prompt_run and not warnings:
+        if model_requests == 0 and is_prompt_run and not warnings:
             exit_alerts.append(
                 Alert(
                     code="zero_intercepted",

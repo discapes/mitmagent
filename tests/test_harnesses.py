@@ -249,6 +249,32 @@ def test_codex_http_only_changes_identified_cli_turns(tmp_path):
     }
 
 
+def test_codex_accepts_inherited_originator_override(tmp_path, monkeypatch):
+    p = profile("code", "codex", tmp_path)
+    a = ProxyAddon(
+        profile=p,
+        dump=tmp_path,
+        cwd="/work",
+        harness="codex",
+        tracker=SessionTracker(profile="code", dump=tmp_path, notify=False),
+    )
+    flow = tflow.tflow()
+    flow.request.method = "POST"
+    flow.request.url = "https://chatgpt.com/backend-api/codex/responses"
+    flow.request.headers["originator"] = "T3 Code"
+    body = {"instructions": "Stock", "input": [{"role": "user", "content": "hello"}]}
+    data = json.dumps(body).encode()
+    flow.request.content = data
+    a.request(flow)
+    assert flow.request.content == data
+    assert (a.tracker.model_requests, a.tracker.chat_requests) == (1, 0)
+
+    monkeypatch.setenv("CODEX_INTERNAL_ORIGINATOR_OVERRIDE", "T3 Code")
+    a.request(flow)
+    assert json.loads(flow.request.content)["instructions"] == p.prompt("/work")
+    assert (a.tracker.model_requests, a.tracker.chat_requests) == (2, 1)
+
+
 def test_claude_filters_builtin_skills_and_handles_drop_tools_with_keep_tools(tmp_path):
     (tmp_path / "custom.yaml").write_text("extends: code\ndrop_tools: [Write, mcp__github__push]\n")
     p = profile("custom", "claude", tmp_path)

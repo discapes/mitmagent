@@ -153,6 +153,22 @@ def test_report_session_issues_surfaces_crash_zero_intercept_and_warnings(tmp_pa
     )
     assert "No chat requests intercepted" in capsys.readouterr().err
 
+    # Prompt run whose inference requests the adapter deliberately passed through stays silent
+    status_path.write_text(json.dumps({"ready": True, "connect_hosts": ["chatgpt.com"], "model_requests": 1, "chat_requests": 0, "warnings": []}))
+    _report_session_issues(
+        harness="codex",
+        profile=prof_no_notify,
+        native_args=["exec", "-"],
+        native_rc=0,
+        elapsed=1.0,
+        proxy_dead_rc=None,
+        status_path=status_path,
+        dump=tmp_path,
+        log_path=log_path,
+    )
+    assert capsys.readouterr().err == ""
+    status_path.write_text(json.dumps({"ready": True, "connect_hosts": [], "chat_requests": 0, "warnings": []}))
+
     # 3. Normal interactive session that lasted >=2s with zero connections -> proxy_bypassed
     _report_session_issues(
         harness="agy",

@@ -154,15 +154,14 @@ class ProxyAddon:
     def request(self, flow: http.HTTPFlow) -> None:
         if not re.fullmatch(self.adapter.HOSTS, flow.request.host, re.I):
             return
-        self.tracker.record_model_request()
-        if self.adapter is not agy and (
-            flow.request.method != "POST" or not self.adapter.matches(flow.request.path)
-        ):
+        is_stream_gen = self.adapter.matches(flow.request.path)
+        if self.adapter is not agy and (flow.request.method != "POST" or not is_stream_gen):
             return
+        if is_stream_gen:
+            self.tracker.record_model_request()
         if not flow.request.raw_content:
             return
 
-        is_stream_gen = self.adapter.matches(flow.request.path)
         try:
             body = json.loads(flow.request.content)
         except ValueError:
@@ -251,12 +250,12 @@ class ProxyAddon:
             if not isinstance(event, dict):
                 return
             if message.from_client:
+                self.tracker.record_model_request()
                 if not codex.select(flow, event, self.profile, self.tracker):
                     flow.metadata["mitmagent_generating"] = False
                     return
                 flow.metadata["mitmagent_generating"] = event.get("generate") is not False
                 flow.metadata["mitmagent_rewritten"] = False
-                self.tracker.record_model_request()
                 result = self.rewrite(event)
                 if result != event:
                     message.text = json.dumps(result)

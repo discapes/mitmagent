@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
@@ -73,9 +74,11 @@ def select(flow, body: dict, profile, tracker) -> bool:
     if not isinstance(body.get("input"), list) or body.get("type", "response.create") != "response.create":
         return False
     # Other API clients launched by shell tools can inherit the same HTTPS proxy.
+    # Embedding apps such as T3 Code rename the originator, and the proxy inherits that setting.
     headers = flow.request.headers
     origin = headers.get("originator") or headers.get("user-agent", "").partition("/")[0]
-    if "codex" not in origin.lower():
+    override = os.environ.get("CODEX_INTERNAL_ORIGINATOR_OVERRIDE")
+    if "codex" not in origin.lower() and not (override and origin == override):
         return False
     metadata = body.get("client_metadata", {})
     raw = metadata.get("x-codex-turn-metadata") or headers.get("x-codex-turn-metadata")
